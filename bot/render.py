@@ -14,7 +14,8 @@ SHOW_PATHS = 40
 DISCLAIMER = "Kết quả nghiên cứu, không phải lời khuyên đầu tư."
 ODD_SHARE = 90        # a median forecast larger than this share of the market's own moves is called out, not labelled a lean
 ODD_MIN_MOVES = 100   # stretches of the forecast's length the history must hold before they are measured directly
-ODD_FLOOR = 0.01      # percent; a market that moves less than this (a stablecoin pair) is not judged
+ODD_FLOOR = 0.01      # percent; a market that moves less than this (a stablecoin pair) is not judged by its own moves
+ODD_QUIET = 1.0       # percent; such a market is still not shown as leaning towards a median move larger than this
 
 
 def decimals(p: float, spread: float = 0.0) -> int:
@@ -75,7 +76,8 @@ def summarize(rid: str, req: dict, market, future: pd.DatetimeIndex, paths: list
     # Kronos can answer a market far from its recent average with a snap back that the market has never made in so
     # few candles (a weekly AAPL chart: -56% in six weeks). Such a result is shown as it is, but not as a lean.
     usual = usual_move(df["close"], len(future))
-    odd = usual is not None and round(abs(d_med), 2) > usual
+    limit = usual if usual is not None else ODD_QUIET if len(df) >= 3 else None
+    odd = limit is not None and round(abs(d_med), 2) > limit
     leans = not odd and abs(d_med) > spread * 0.15 and abs(up - 50) >= 10
     verdict = "Dự báo bất thường" if odd else "Nghiêng TĂNG" if leans and d_med > 0 else "Nghiêng GIẢM" if leans else "Không rõ hướng"
     pick = np.linspace(0, len(p) - 1, min(SHOW_PATHS, len(p))).astype(int)
@@ -124,8 +126,9 @@ def odd_lines(r: dict) -> list[str]:
     """Why a result is marked as odd, in two short sentences (empty for an ordinary result)."""
     if not r.get("odd"):
         return []
-    n, u = r["steps"], r["usual_pct"]
-    return [f"Median {pct(r['p50'][-1], r['last'])} sau {n} nến là mức bất thường: mã này hiếm khi đi quá ±{u:.{1 if u >= 1 else 2}f}% trong {n} nến.",
+    n, u = r["steps"], r.get("usual_pct")
+    why = f"mã này hiếm khi đi quá ±{u:.{1 if u >= 1 else 2}f}% trong {n} nến" if u is not None else "mã này gần như đứng yên trong dữ liệu đã có"
+    return [f"Median {pct(r['p50'][-1], r['last'])} sau {n} nến là mức bất thường: {why}.",
             "Nhiều khả năng model đọc sai, đừng coi đây là tín hiệu."]
 
 

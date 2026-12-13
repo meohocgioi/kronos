@@ -141,7 +141,9 @@ Defaults when you leave something out: USDT pair, perpetual (add `spot` for spot
 500 paths, Kronos-small. Send a `.csv` file to forecast from your own data (for example a TradingView "Export
 chart data" file); the bot reads the candle size from the file, and an optional caption such as `300 base` sets
 paths and model. Times in the file are read as UTC. A last candle that is still forming is left out when the
-bot can tell (the file is recent and the market trades straight after that candle).
+bot can tell (the file is recent and the market trades straight after that candle). On 2-hour and 4-hour candles
+of a market with a lunch break (Vietnam, Hong Kong, China, Japan) the candle before the break is also left out
+until the break is over; export after the afternoon session opens to have it counted.
 `/help` shows this in the chat. `/diag` reports which exchanges the server can reach, how fast it is, whether the
 fast sampler still matches the reference, and the last few errors.
 

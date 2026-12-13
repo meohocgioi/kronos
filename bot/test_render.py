@@ -145,6 +145,11 @@ def test_a_forecast_no_market_like_this_one_makes_is_called_out_not_labelled_a_l
     assert short["odd"] and short["verdict"] == "Dự báo bất thường"
     quiet = result(drift=0.0005, vol=1e-6)                     # a market that does not move is not judged
     assert quiet["usual_pct"] is None and not quiet["odd"]
+    absurd = result(drift=-0.1, vol=1e-6)                      # ... unless the forecast is a move it has plainly never made
+    assert absurd["usual_pct"] is None and absurd["odd"] and absurd["leans"] == 0 and absurd["verdict"] == "Dự báo bất thường"
+    note = render.odd_note(absurd)
+    assert "gần như đứng yên" in note and "±" not in note and note in page.build(absurd, "https://bot.test", 4 * HOUR)
+    assert "gần như đứng yên" in render.caption(absurd, None, 4 * HOUR) and render.png(absurd, 4 * HOUR)[:8] == b"\x89PNG\r\n\x1a\n"
 
 
 def test_the_warning_never_shows_the_same_number_for_the_forecast_and_for_the_usual_move():

@@ -183,6 +183,15 @@ def test_csv_whose_last_candle_is_still_forming_is_forecast_from_the_one_before(
     assert bot.photos() == [] and "63 nến đã đóng" in bot.texts()[-1]
 
 
+def test_csv_trading_hours_come_from_the_whole_file_not_only_the_candles_the_model_reads(bot):
+    claim(bot)
+    bot.csv = csv_text(rows=3000, step=60, start=1_700_000_040)   # Tuesday 22:14 to Thursday 00:13 UTC, one-minute candles
+    core.handle_update(bot.ctx, document())
+    result = bot.ctx.sent[-1]
+    assert len(bot.given) == 512                                  # 512 candles cover 8.5 hours of the day...
+    assert result["future"][0] - result["last_t"] == 60           # ...the file covers all of it: the next minute is next
+
+
 def test_csv_caption_that_contradicts_the_file_is_refused(bot):
     claim(bot)
     bot.csv = csv_text(step=86400)

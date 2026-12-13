@@ -326,6 +326,9 @@ def drop_forming(df: pd.DataFrame, iv: int, now: pd.Timestamp | None = None) -> 
         same_time = (ts.dt.hour == nxt.hour) & (ts.dt.minute == nxt.minute)
         if ts.iloc[-1] - ts.iloc[0] >= pd.Timedelta(days=8):  # every weekday has been seen: Friday's last candle is not Monday's
             same_time &= ts.dt.day_of_week == nxt.day_of_week
+            recent = ts >= last - pd.Timedelta(days=21)  # as in future_index: older candles sit an hour off after a clock change
+            if last - ts[recent].iloc[0] >= pd.Timedelta(days=8):
+                same_time &= recent
         forming = bool(ts.diff().dropna().eq(step).all()) or (iv < 86400 and bool(same_time.any()))
     return df.iloc[:-1].reset_index(drop=True) if forming else df
 

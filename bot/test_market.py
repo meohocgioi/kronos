@@ -285,9 +285,25 @@ def test_yahoo_final_hour_is_finished_when_the_session_closes():
     assert last("1h", at(15, 45)) == at(14, 30)                       # still trading: the final hour is left out
     assert last("1h", at(16, 5)) == at(15, 30)                        # closed: it counts, without waiting until 16:30
     assert last("4h", at(15, 45)) == at(8) and last("4h", at(16, 5)) == at(12)
+    h4 = market._closed_yahoo(frame(d.index), "4h", at(16, 5), 512, session_end=at(16))
+    assert h4["volume"].iloc[-1] == 4000                              # the 12:00 candle is closed with its final hour in it
     assert market._closed_yahoo(d, "1h", at(16, 5), 512)["timestamps"].iloc[-1] == at(14, 30)   # close unknown: wait the full hour
     midday = d[d.index <= at(12, 30)]
     assert market._closed_yahoo(midday, "1h", at(12, 40), 512, session_end=at(16))["timestamps"].iloc[-1] == at(11, 30)
+
+
+def test_yahoo_trading_hours_come_from_a_longer_run_than_the_model_reads(monkeypatch):
+    asked = []
+
+    def fake_fetch(ticker, tf, n):
+        asked.append(n)
+        return pd.DataFrame({"timestamps": pd.date_range(end="2026-12-09 12:00", periods=n, freq="1min"), "close": 1.0}), "UTC"
+
+    monkeypatch.setattr(market, "fetch_yahoo", fake_fetch)
+    m = market.load_yahoo("FX:EURUSD", "1m", 512)
+    assert asked == [market.SEEN] and len(m.df) == 512 and len(m.seen) == market.SEEN > 512
+    assert m.seen.iloc[-1] == m.df["timestamps"].iloc[-1]
+    assert market.future_index(m.df["timestamps"], 60, m.always_open, steps=1, seen=m.seen)[0] == pd.Timestamp("2026-12-09 12:01")
 
 
 def test_yahoo_needs_enough_candles():
@@ -355,6 +371,10 @@ def test_csv_candle_that_is_still_forming_is_left_out_only_when_that_is_certain(
     fx = table([t for t in pd.date_range("2026-11-02", "2026-12-11 20:00", freq="4h") if t.weekday() < 5])   # Monday 00:00 ... Friday 20:00
     assert last(fx, 4 * 3600, "2026-12-11 22:30") == pd.Timestamp("2026-12-11 20:00")        # closed for the weekend: finished
     assert last(fx[fx["timestamps"] <= "2026-12-10 12:00"], 4 * 3600, "2026-12-10 13:00") == pd.Timestamp("2026-12-10 08:00")
+    ny = pd.DatetimeIndex(us_hours(pd.bdate_range("2026-01-05", "2026-06-12")), tz="America/New_York")
+    summer = table(ny.tz_convert("UTC").tz_localize(None))                                   # UTC file: 19:30 last in summer, 20:30 in winter
+    assert last(summer, 3600, "2026-06-12 20:05") == pd.Timestamp("2026-06-12 19:30")        # after the close: winter's 20:30 says nothing
+    assert last(summer[summer["timestamps"] <= "2026-06-12 17:30"], 3600, "2026-06-12 18:00") == pd.Timestamp("2026-06-12 16:30")
     weekly = table(pd.date_range(end="2026-12-07 02:00", periods=100, freq="7D"))            # weeks stamped at Monday's open
     assert last(weekly, 7 * 86400, "2026-12-09 05:00") == pd.Timestamp("2026-11-30 02:00")   # Wednesday: the week is forming
     assert last(weekly, 7 * 86400, "2026-12-12 05:00") == pd.Timestamp("2026-12-07 02:00")   # Saturday: a stock's week is done
