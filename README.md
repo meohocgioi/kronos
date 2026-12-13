@@ -6,7 +6,7 @@ You never need to type commands. A launcher you double-click handles setup and s
 
 ## Telegram bot (no PC needed)
 
-The same forecasts are available from a Telegram bot that runs on a pay-per-second cloud GPU, for when your PC is off. See [bot/README.md](bot/README.md).
+The same forecasts are available from a Telegram bot that runs in the cloud, for when your PC is off. It needs no GPU: a faster sampler that reproduces the Kronos reference path for path does a forecast in about a second on two CPU cores. See [bot/README.md](bot/README.md).
 
 ## Updates
 

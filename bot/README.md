@@ -23,11 +23,17 @@ is why the PC app wants a GPU. But every path shares the same history, and the m
 computes the history once and reuses it: each new candle then costs one position of work instead of the whole
 window. 500 paths × 6 candles take about a second on two CPU cores, against minutes for the reference sampler.
 
-This is not an approximation. As long as history + forecast fit in the model's context window (512 candles for
-Kronos-small and Kronos-base), the reference never slides its window, and the fast sampler computes the same thing.
-The bot therefore gives the model the most recent `512 - steps` candles (506 for the default 6-candle forecast).
-`bot/test_fast.py` runs both samplers from the same random state and requires identical paths; the deploy workflow
-runs it before every deploy, and `/diag` in the bot repeats the check on the live server.
+The reuse is exact as long as the model's window never slides, that is, as long as history + forecast fit in its
+context (512 candles for Kronos-small and Kronos-base, 2048 for Kronos-mini). So the bot normalises and tokenises
+all the candles exactly as the reference does, and then lets the model work on the most recent `512 - steps` of
+them (506 for the default 6-candle forecast). That is the window the reference itself ends up with at its last
+step; at earlier steps the reference still sees up to `steps` older candles that the bot has already dropped. It
+is the one place where the bot and the PC app differ, and it only concerns the oldest few of 512 candles.
+
+`bot/test_fast.py` checks the claim on real numbers, from the same random state: the fast sampler must produce
+the same paths as the reference's own inference loop on that window, and the same paths as the public
+`KronosPredictor.predict_batch` whenever nothing has to be dropped. The deploy workflow runs these tests before
+every deploy, then repeats the check on the real worker, and `/diag` in the bot repeats it on the live server.
 
 The check only holds for the model code and library versions pinned in `bot/versions.py`. If you change them, the
 tests tell you whether the fast sampler still matches.

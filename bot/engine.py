@@ -53,8 +53,8 @@ def history_used(model: str, n_rows: int, steps: int) -> int:
 def sample_paths(model: str, rows: list, ts: list, future_ts: list, n_paths: int, seed: int = 0) -> list:
     """rows: [[open, high, low, close, volume], ...]; ts / future_ts: epoch seconds. Returns n_paths x steps closes.
 
-    Uses the prefix-cached sampler (bot/fast.py), which gives the reference sampler's results on the most recent
-    `context - steps` candles at a small fraction of the cost.
+    Uses the prefix-cached sampler (bot/fast.py): the reference sampler's computation, with the model's window
+    fixed to the most recent `context - steps` history tokens, at a small fraction of the cost.
     """
     pred = predictor(model)  # before seeding: building a model draws random numbers (layer initialisation)
     torch.manual_seed(seed)
@@ -90,9 +90,13 @@ def _synthetic(n: int = LOOKBACK):
     return rows, ts, lambda steps: [ts[-1] + 3600 * (i + 1) for i in range(steps)]
 
 
-def self_check(model: str = "small", steps: int = 3, n_paths: int = 4) -> dict:
-    """Fast sampler vs the unmodified Kronos sampler from the same random state: do they produce the same paths?"""
-    rows, ts, fut = _synthetic()
+def self_check(model: str = "small", steps: int = 3, n_paths: int = 4, n_rows: int = LOOKBACK) -> dict:
+    """Fast sampler vs the reference from the same random state: do they produce the same paths?
+
+    With a full history the reference's inference loop is run on the same window; with a history short enough
+    that nothing is dropped, the public KronosPredictor.predict_batch is compared too.
+    """
+    rows, ts, fut = _synthetic(n_rows)
     return fast.verify(predictor(model), rows, ts, fut(steps), n_paths=n_paths)
 
 
@@ -112,4 +116,11 @@ def describe() -> dict:
         pass
     return {"device": device_name(), "cuda": torch.cuda.is_available(), "cpu": cpu, "threads": torch.get_num_threads(),
             "host_cores": os.cpu_count(), "torch": torch.__version__, "cpu_flags": flags, "seconds_500x6": t_500x6,
-            "check": self_check()}
+            "check": _combined_check()}
+
+
+def _combined_check() -> dict:
+    full, short = self_check(), self_check(n_rows=256)  # same window as the reference's loop; and the public API
+    return {"paths": full["paths"] + short["paths"],
+            "identical_paths": full["identical_paths"] + min(short["identical_paths"], short["identical_to_public_api"]),
+            "max_rel_diff": max(full["max_rel_diff"], short["max_rel_diff"])}
