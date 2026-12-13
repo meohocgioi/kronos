@@ -1,0 +1,44 @@
+name: Deploy Telegram bot
+
+on:
+  push:
+    branches: [main]
+    paths: ["bot/**", ".github/workflows/deploy-bot.yml"]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-bot
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+      TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+      KRONOS_REGION: ${{ vars.KRONOS_REGION || 'ap' }}
+    steps:
+      - name: Check that the three secrets exist
+        run: |
+          missing=""
+          [ -n "$MODAL_TOKEN_ID" ] || missing="$missing MODAL_TOKEN_ID"
+          [ -n "$MODAL_TOKEN_SECRET" ] || missing="$missing MODAL_TOKEN_SECRET"
+          [ -n "$TELEGRAM_TOKEN" ] || missing="$missing TELEGRAM_TOKEN"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing. Add them under Settings > Secrets and variables > Actions, then re-run this workflow."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Modal
+        run: pip install "modal>=1.1,<2" "requests>=2.31,<3"
+      - name: Store the bot token in Modal
+        run: modal secret create kronos-bot TELEGRAM_TOKEN="$TELEGRAM_TOKEN" --force
+      - name: Deploy
+        run: modal deploy -m bot.modal_app
+      - name: Connect Telegram to the bot
+        run: python -m bot.set_webhook

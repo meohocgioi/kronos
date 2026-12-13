@@ -4,6 +4,10 @@ A point-and-click app that runs the [Kronos](https://github.com/shiyu-coder/Kron
 
 You never need to type commands. A launcher you double-click handles setup and starting the app.
 
+## Telegram bot (no PC needed)
+
+The same forecasts are available from a Telegram bot that runs on a pay-per-second cloud GPU, for when your PC is off. See [bot/README.md](bot/README.md).
+
 ## Updates
 
 The **Updates** badge at the top right of the page checks GitHub each time the page opens. It covers two things:
