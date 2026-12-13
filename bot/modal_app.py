@@ -136,6 +136,48 @@ def check() -> None:
         raise SystemExit("The fast sampler does not match the Kronos reference on the worker. Not deploying.")
 
 
+@app.function(image=worker_image, volumes={str(DATA): vol}, region=REGION, cpu=CORES, memory=3072, timeout=600)
+def smoke_page() -> str:
+    """Store one result on the volume exactly as a real forecast does (synthetic candles, no network). Returns its id."""
+    import secrets
+
+    import pandas as pd
+
+    from bot import engine, market, render, store
+
+    vol.reload()
+    for old in (DATA / "results").glob("selfcheck-*"):  # left over from earlier deploys
+        old.unlink()
+    rows, ts, fut = engine._synthetic()
+    df = pd.DataFrame(rows, columns=["open", "high", "low", "close", "volume"])
+    df["timestamps"] = pd.to_datetime(ts, unit="s")
+    mk = market.Market(df, "kiểm tra tự động sau khi triển khai", "UTC", True, "Dữ liệu giả lập")
+    future = market.future_index(df["timestamps"], 3600, True, steps=6)
+    f = _forecast("small", rows, ts, fut(6), 100)
+    rid = "selfcheck-" + secrets.token_hex(4)
+    r = render.summarize(rid, {"interval": "1h", "model": "small"}, mk, future, f["paths"], f["seconds"], f["device"])
+    r["history"] = f["history"]
+    store.write_json(store.result_path(DATA, rid, "json"), r)
+    store.write_bytes(store.result_path(DATA, rid, "png"), render.png(r, 3600))
+    vol.commit()
+    return rid
+
+
+@app.local_entrypoint()
+def check_page() -> None:
+    """`modal run -m bot.modal_app::check_page`, after a deploy: the deployed web endpoint must serve a result a worker just stored."""
+    import urllib.request
+
+    url = modal.Function.from_name(APP_NAME, "web").get_web_url().rstrip("/")
+    rid = smoke_page.remote()
+    for path, kind in ((f"/c/{rid}", "text/html"), (f"/c/{rid}.png", "image/png")):
+        with urllib.request.urlopen(url + path, timeout=120) as r:
+            body, got = r.read(), r.headers.get("content-type", "")
+        if kind not in got or len(body) < 1000:
+            raise SystemExit(f"{path}: expected {kind}, got {got!r} with {len(body)} bytes")
+    print("A result stored by a worker is served by the web endpoint (page and image).")
+
+
 @app.function(image=web_image, secrets=[secret], volumes={str(DATA): vol}, scaledown_window=120, max_containers=2)
 @modal.concurrent(max_inputs=30)
 @modal.asgi_app()
@@ -204,7 +246,8 @@ def web():
         key = f"u{update.get('update_id')}"
         try:
             fresh = await seen.put.aio(key, 1, skip_if_exists=True)
-        except Exception:
+        except Exception as e:
+            print(f"[web] update de-duplication unavailable: {type(e).__name__}: {e}", flush=True)
             fresh = True  # de-duplication is best effort; a working bot matters more
         if not fresh:
             return {"ok": True}

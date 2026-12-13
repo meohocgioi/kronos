@@ -30,6 +30,7 @@ def test_history_is_trimmed_to_fit_the_context_window():
 
 def test_shapes_and_determinism():
     rows, ts, fut = engine._synthetic()
+    engine._predictors.clear()  # start cold: loading a model must not disturb the seeded random stream
     a = engine.sample_paths("small", rows, ts, fut(5), 12, seed=7)
     b = engine.sample_paths("small", rows, ts, fut(5), 12, seed=7)
     c = engine.sample_paths("small", rows, ts, fut(5), 12, seed=8)

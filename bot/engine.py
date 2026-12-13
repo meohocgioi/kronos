@@ -56,8 +56,9 @@ def sample_paths(model: str, rows: list, ts: list, future_ts: list, n_paths: int
     Uses the prefix-cached sampler (bot/fast.py), which gives the reference sampler's results on the most recent
     `context - steps` candles at a small fraction of the cost.
     """
+    pred = predictor(model)  # before seeding: building a model draws random numbers (layer initialisation)
     torch.manual_seed(seed)
-    return fast.sample(predictor(model), rows, ts, future_ts, n_paths).tolist()
+    return fast.sample(pred, rows, ts, future_ts, n_paths).tolist()
 
 
 def _reference_batches(pred: KronosPredictor, rows: list, ts: list, future_ts: list, batches: list) -> list:
@@ -75,8 +76,9 @@ def _reference_batches(pred: KronosPredictor, rows: list, ts: list, future_ts: l
 def sample_paths_reference(model: str, rows: list, ts: list, future_ts: list, n_paths: int, seed: int = 0) -> list:
     """The unmodified Kronos sampler on the full history (sliding window), as the PC app calls it. Slow; kept for checking."""
     chunk = 128 if device() != "cpu" else 8
+    pred = predictor(model)  # before seeding, as in sample_paths
     torch.manual_seed(seed)
-    return _reference_batches(predictor(model), rows, ts, future_ts, [min(chunk, n_paths - i) for i in range(0, n_paths, chunk)])
+    return _reference_batches(pred, rows, ts, future_ts, [min(chunk, n_paths - i) for i in range(0, n_paths, chunk)])
 
 
 

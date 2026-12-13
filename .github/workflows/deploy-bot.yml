@@ -63,3 +63,5 @@ jobs:
         run: modal deploy -m bot.modal_app
       - name: Connect Telegram to the bot and verify the endpoint
         run: python -m bot.set_webhook
+      - name: Check that a stored result is served as a chart page
+        run: modal run -m bot.modal_app::check_page
