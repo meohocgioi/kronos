@@ -2,9 +2,11 @@
 
 Three pieces, all scale-to-zero:
   web       - receives Telegram's webhook calls and serves the shareable chart pages
-  process   - handles one update: fetches candles, calls the GPU, renders, replies (CPU, pinned to a region
-              so exchanges that block US IPs can be reached)
-  Forecaster- runs Kronos on a GPU; only alive while forecasts are running
+  process   - handles one update: fetches candles, calls the Forecaster, renders, replies (CPU, pinned to a
+              region so exchanges that block US IPs can be reached)
+  Forecaster- runs Kronos; only alive while forecasts are running. On a GPU by default. Modal only allows GPUs
+              once the account has a payment method, so KRONOS_COMPUTE=cpu deploys a CPU-only variant instead
+              (slower, same results).
 
 Deploy:  modal deploy -m bot.modal_app      (done automatically by .github/workflows/deploy-bot.yml)
 """
@@ -17,6 +19,11 @@ import modal
 
 APP_NAME = "kronos-bot"
 REGION = os.environ.get("KRONOS_REGION", "ap")  # where candles are fetched from: "ap", "eu", or a narrower Modal region
+# "gpu" or "cpu". Read from the environment at deploy time and baked into the images, so containers see the same value.
+COMPUTE = "cpu" if os.environ.get("KRONOS_COMPUTE", "gpu").strip().lower() == "cpu" else "gpu"
+USE_GPU = COMPUTE == "gpu"
+CPU_CORES = 8                            # physical cores for the CPU variant
+MAX_WORK = 30000 if USE_GPU else 6000    # largest forecast (paths x candles): keeps one request to a few minutes of compute
 DATA = Path("/data")
 
 app = modal.App(APP_NAME)
@@ -27,6 +34,7 @@ base_image = (
     modal.Image.debian_slim(python_version="3.12")
     .pip_install("ccxt>=4.4,<5", "yfinance>=0.2.50,<2", "pandas>=2.2,<4", "numpy<3", "matplotlib>=3.8,<4",
                  "requests>=2.31,<3", "fastapi[standard]>=0.115,<1")
+    .env({"KRONOS_COMPUTE": COMPUTE})
     .add_local_python_source("bot")
 )
 
@@ -41,20 +49,22 @@ def _download_weights() -> None:
         KronosTokenizer.from_pretrained(name)
 
 
-gpu_image = (
+model_image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("git")
-    .pip_install("torch==2.6.0", index_url="https://download.pytorch.org/whl/cu124")
+    .pip_install("torch==2.6.0", index_url="https://download.pytorch.org/whl/" + ("cu124" if USE_GPU else "cpu"))
     .pip_install("pandas>=2.2,<4", "numpy<3", "einops>=0.7,<1", "huggingface-hub>=0.20,<3", "safetensors>=0.4,<1", "tqdm<5")
     .run_commands("git clone --depth 1 https://github.com/shiyu-coder/Kronos /opt/Kronos")
     .env({"HF_HOME": "/opt/hf", "KRONOS_CODE_DIR": "/opt/Kronos"})
     .run_function(_download_weights)  # weights are baked into the image, so a cold start downloads nothing
-    .env({"HF_HUB_OFFLINE": "1"})
+    .env({"HF_HUB_OFFLINE": "1", "KRONOS_COMPUTE": COMPUTE, "KRONOS_THREADS": str(CPU_CORES)})
     .add_local_python_source("bot")
 )
+# What the Forecaster runs on. The GPU list is a preference order; Modal picks the first type it can start.
+MODEL_RESOURCES = {"gpu": ["L4", "A10G", "T4"]} if USE_GPU else {"cpu": CPU_CORES, "memory": 4096}
 
 
-@app.cls(image=gpu_image, gpu=["L4", "A10G", "T4"], scaledown_window=20, timeout=900, max_containers=1)
+@app.cls(image=model_image, scaledown_window=20, timeout=900, max_containers=1, **MODEL_RESOURCES)
 class Forecaster:
     @modal.enter()
     def load(self) -> None:
@@ -64,17 +74,21 @@ class Forecaster:
 
     @modal.method()
     def forecast(self, model: str, rows: list, ts: list, future_ts: list, n_paths: int) -> dict:
-        import torch
         t0 = time.time()
         paths = self.engine.sample_paths(model, rows, ts, future_ts, n_paths)
-        dev = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
-        return {"paths": paths, "seconds": time.time() - t0, "device": dev}
+        return {"paths": paths, "seconds": time.time() - t0, "device": self.engine.device_name()}
+
+    @modal.method()
+    def info(self) -> dict:
+        """What this container runs on and how fast it samples; shown by the bot's /diag command."""
+        return self.engine.describe()
 
 
 def _ctx(base_url: str):
     from bot import core
     return core.Ctx(token=os.environ["TELEGRAM_TOKEN"], data_dir=DATA, base_url=base_url.rstrip("/"),
-                    forecast=lambda *a: Forecaster().forecast.remote(*a), commit=vol.commit, reload=vol.reload)
+                    forecast=lambda *a: Forecaster().forecast.remote(*a), info=lambda: Forecaster().info.remote(),
+                    commit=vol.commit, reload=vol.reload, max_work=MAX_WORK, compute=COMPUTE)
 
 
 @app.function(image=base_image, secrets=[secret], volumes={str(DATA): vol}, region=REGION, timeout=1200, max_containers=3)

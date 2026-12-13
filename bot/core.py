@@ -51,6 +51,9 @@ class Ctx:
     data_dir: Path
     base_url: str                                   # public URL of the web endpoint, no trailing slash
     forecast: Callable[..., dict]                   # (model, rows, ts, future_ts, n_paths) -> {"paths": [...], "device": str}
+    info: Callable[[], dict] | None = None          # hardware + speed of the machine that runs Kronos (for /diag)
+    max_work: int = MAX_WORK                        # largest paths x candles one request may ask for
+    compute: str = "gpu"                            # "gpu" or "cpu": only changes what the bot tells the user
     commit: Callable[[], None] = lambda: None       # persist data_dir
     reload: Callable[[], None] = lambda: None       # refresh data_dir before reading
     api: str = "https://api.telegram.org"
@@ -104,6 +107,28 @@ def load_result(ctx: Ctx, rid: str) -> dict | None:
         return None
 
 
+def load_speed(ctx: Ctx) -> dict:
+    """Seconds per path per candle seen on recent runs, per model; used to tell the user how long a run will take."""
+    try:
+        return json.loads((ctx.data_dir / "speed.json").read_text())
+    except Exception:
+        return {}
+
+
+def save_speed(ctx: Ctx, model: str, value: float) -> None:
+    try:
+        speeds = load_speed(ctx)
+        speeds[model] = round(value if model not in speeds else 0.5 * speeds[model] + 0.5 * value, 6)
+        (ctx.data_dir / "speed.json").write_text(json.dumps(speeds))
+        ctx.commit()
+    except Exception as e:  # an estimate is a nicety; never fail a finished forecast over it
+        print(f"[speed] not saved: {e}", flush=True)
+
+
+def _duration(seconds: float) -> str:
+    return f"{max(1, round(seconds))} giây" if seconds < 90 else f"{seconds / 60:.0f} phút"
+
+
 # ---------------------------------------------------------------- forecast
 
 def describe(req: Req) -> str:
@@ -155,12 +180,16 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
         steps = len(future)
         if steps > MAX_STEPS:
             raise ParseError(f"Như vậy là {steps} nến, vượt giới hạn {MAX_STEPS}. Hãy chọn khung nến lớn hơn hoặc dự báo ngắn hơn.")
-        if steps * req.paths > MAX_WORK:
-            raise ParseError(f"{req.paths} paths × {steps} nến là quá nặng (giới hạn {MAX_WORK:,} path-nến). "
-                             f"Giảm còn khoảng {max(4, MAX_WORK // steps)} paths hoặc dự báo ít nến hơn.")
+        if steps * req.paths > ctx.max_work:
+            why = " khi bot chạy bằng CPU" if ctx.compute == "cpu" else ""
+            raise ParseError(f"{req.paths} paths × {steps} nến là quá nặng{why} (giới hạn {ctx.max_work:,} path-nến). "
+                             f"Giảm còn khoảng {max(4, ctx.max_work // steps)} paths hoặc dự báo ít nến hơn.")
 
+        speed = load_speed(ctx).get(req.model)
+        eta = f"Ước tính khoảng {_duration(speed * req.paths * steps)} tính toán. " if speed else ""
         say(f"🧠 {mk.label} · {mk.source} · {TF_LABEL.get(req.interval, req.interval)}\n"
-            f"Đang chạy Kronos-{req.model}: {req.paths} paths × {steps} nến…\n(Nếu bot vừa nghỉ, GPU cần khoảng nửa phút để khởi động.)")
+            f"Đang chạy Kronos-{req.model}: {req.paths} paths × {steps} nến…\n"
+            f"{eta}Nếu bot vừa nghỉ, máy cần thêm khoảng nửa phút để khởi động.")
         df = mk.df
         t0 = time.time()
         out = ctx.forecast(req.model, df[["open", "high", "low", "close", "volume"]].values.tolist(),
@@ -180,7 +209,8 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
         sent = tg(ctx, "sendPhoto", files={"photo": ("kronos.png", img, "image/png")}, chat_id=chat_id,
                   caption=render.caption(r, url, iv), parse_mode="HTML", reply_markup=keyboard(rid, req, url))
         ctx.sent.append(r)
-        print(f"[run] {describe(req)} -> {rid}: gpu {r['seconds']}s, total {took:.1f}s on {r['device']}", flush=True)
+        print(f"[run] {describe(req)} -> {rid}: compute {r['seconds']}s, total {took:.1f}s on {r['device']}", flush=True)
+        save_speed(ctx, req.model, r["seconds"] / max(1, req.paths * steps))
         if sent and mid:
             tg(ctx, "deleteMessage", chat_id=chat_id, message_id=mid)
         elif not sent:
@@ -195,7 +225,19 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
 # ---------------------------------------------------------------- diagnostics
 
 def diag(ctx: Ctx, chat_id: int) -> None:
-    lines = [f"Khu vực máy chủ: {os.environ.get('MODAL_REGION', 'không rõ')}"]
+    tg(ctx, "sendMessage", chat_id=chat_id, text="Đang kiểm tra, chờ khoảng một phút…")
+    lines = [f"Khu vực máy chủ lấy dữ liệu: {os.environ.get('MODAL_REGION', 'không rõ')}"]
+    if ctx.info:
+        try:
+            i = ctx.info()
+            sps = i["s_per_path_step"]
+            lines.append(f"Máy chạy Kronos: {i['device']}" + ("" if i.get("cuda") else f" · {i.get('cpu', '')}"))
+            lines.append(f"Tốc độ: {sps * 1000:.1f} ms mỗi path-nến → 200 paths × 6 nến ≈ {_duration(sps * 1200)}, "
+                         f"500 × 6 ≈ {_duration(sps * 3000)}")
+            lines.append(f"torch {i.get('torch')} · {i.get('threads')} luồng / {i.get('host_cores')} lõi máy chủ · {i.get('cpu_flags') or 'không có avx512'}")
+        except Exception as e:
+            lines.append(f"❌ Máy chạy Kronos: {type(e).__name__}: {str(e)[:200]}")
+    lines.append(f"Chế độ: {'GPU' if ctx.compute == 'gpu' else 'CPU (chưa bật GPU)'} · giới hạn {ctx.max_work:,} path-nến mỗi lần")
     try:
         ip = requests.get("https://ipinfo.io/json", timeout=10).json()
         lines.append(f"IP ra ngoài: {ip.get('country', '?')} · {ip.get('city', '?')} · {ip.get('org', '?')}")

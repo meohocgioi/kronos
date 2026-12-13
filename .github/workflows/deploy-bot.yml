@@ -19,6 +19,9 @@ jobs:
       MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       KRONOS_REGION: ${{ vars.KRONOS_REGION || 'ap' }}
+      # auto: use a GPU if the Modal account allows it, otherwise deploy the CPU variant. Set the repository
+      # variable KRONOS_COMPUTE to "gpu" or "cpu" to force one.
+      COMPUTE_CHOICE: ${{ vars.KRONOS_COMPUTE || 'auto' }}
     steps:
       - name: Check that the three secrets exist
         run: |
@@ -39,6 +42,20 @@ jobs:
       - name: Store the bot token in Modal
         run: modal secret create kronos-bot TELEGRAM_TOKEN="$TELEGRAM_TOKEN" --force
       - name: Deploy
-        run: modal deploy -m bot.modal_app
+        run: |
+          set -o pipefail  # so a failed "modal deploy | tee" counts as failed
+          if [ "$COMPUTE_CHOICE" = "cpu" ]; then
+            KRONOS_COMPUTE=cpu modal deploy -m bot.modal_app
+            mode=cpu
+          elif KRONOS_COMPUTE=gpu modal deploy -m bot.modal_app 2>&1 | tee deploy.log; then
+            mode=gpu
+          elif [ "$COMPUTE_CHOICE" = "auto" ] && grep -qi "payment method" deploy.log; then
+            echo "::warning::Modal only allows GPUs on accounts with a payment method. Deploying the CPU variant instead."
+            KRONOS_COMPUTE=cpu modal deploy -m bot.modal_app
+            mode=cpu
+          else
+            exit 1
+          fi
+          echo "Deployed in $mode mode" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Connect Telegram to the bot
         run: python -m bot.set_webhook
