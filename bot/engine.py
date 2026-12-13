@@ -1,8 +1,9 @@
-"""Kronos sampling. Imported only where torch is installed (the GPU container, or a local test)."""
+"""Kronos sampling. Imported only where torch is installed (the bot's worker container, or a local test)."""
 from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 
 import numpy as np
@@ -12,6 +13,8 @@ import torch
 sys.path.insert(0, os.environ.get("KRONOS_CODE_DIR", "/opt/Kronos"))
 from model import Kronos, KronosPredictor, KronosTokenizer  # noqa: E402
 
+from . import fast  # noqa: E402  (needs the Kronos code on sys.path)
+
 MODELS = {
     "mini": ("NeoQuasar/Kronos-mini", "NeoQuasar/Kronos-Tokenizer-2k", 2048),
     "small": ("NeoQuasar/Kronos-small", "NeoQuasar/Kronos-Tokenizer-base", 512),
@@ -19,44 +22,47 @@ MODELS = {
 }
 LOOKBACK = 512
 _predictors: dict = {}
+_load_lock = threading.Lock()
+
+# In a container torch would otherwise start one thread per HOST core, far more than the container may use.
+if not torch.cuda.is_available() and os.environ.get("KRONOS_THREADS", "").isdigit():
+    torch.set_num_threads(max(1, int(os.environ["KRONOS_THREADS"])))
 
 
 def device() -> str:
     return "cuda:0" if torch.cuda.is_available() else "cpu"
 
 
-def _cpu_model() -> str:
-    try:
-        for line in open("/proc/cpuinfo"):
-            if line.startswith("model name"):
-                return line.split(":", 1)[1].strip()
-    except OSError:
-        pass
-    return "CPU"
-
-
 def device_name() -> str:
     return torch.cuda.get_device_name(0) if torch.cuda.is_available() else f"CPU ({torch.get_num_threads()} luồng)"
 
 
-# On a CPU container torch would otherwise start one thread per HOST core, far more than the container may use.
-if not torch.cuda.is_available() and os.environ.get("KRONOS_THREADS", "").isdigit():
-    torch.set_num_threads(max(1, int(os.environ["KRONOS_THREADS"])))
-
-
 def predictor(name: str) -> KronosPredictor:
-    if name not in _predictors:
-        model_id, tok_id, ctx = MODELS[name]
-        _predictors[name] = KronosPredictor(Kronos.from_pretrained(model_id), KronosTokenizer.from_pretrained(tok_id),
-                                            device=device(), max_context=ctx)
+    with _load_lock:  # the worker warms a model up in a background thread while the request thread fetches candles
+        if name not in _predictors:
+            model_id, tok_id, ctx = MODELS[name]
+            _predictors[name] = KronosPredictor(Kronos.from_pretrained(model_id), KronosTokenizer.from_pretrained(tok_id),
+                                                device=device(), max_context=ctx)
     return _predictors[name]
 
 
+def history_used(model: str, n_rows: int, steps: int) -> int:
+    return fast.history_length(n_rows, MODELS[model][2], steps)
+
+
 def sample_paths(model: str, rows: list, ts: list, future_ts: list, n_paths: int, seed: int = 0) -> list:
-    """rows: [[open, high, low, close, volume], ...]; ts / future_ts: epoch seconds. Returns n_paths x steps closes."""
-    if torch.cuda.is_available():
-        torch.backends.cuda.matmul.allow_tf32 = True
-        torch.backends.cudnn.allow_tf32 = True
+    """rows: [[open, high, low, close, volume], ...]; ts / future_ts: epoch seconds. Returns n_paths x steps closes.
+
+    Uses the prefix-cached sampler (bot/fast.py), which gives the reference sampler's results on the most recent
+    `context - steps` candles at a small fraction of the cost.
+    """
+    torch.manual_seed(seed)
+    closes = fast.sample(predictor(model), rows, ts, future_ts, n_paths)
+    return np.round(closes, 10).tolist()
+
+
+def sample_paths_reference(model: str, rows: list, ts: list, future_ts: list, n_paths: int, seed: int = 0) -> list:
+    """The unmodified Kronos sampler (KronosPredictor.predict_batch), as the PC app calls it. Slow; kept for checking."""
     pred = predictor(model)
     x = pd.DataFrame(rows, columns=["open", "high", "low", "close", "volume"], dtype="float64")
     x_ts = pd.Series(pd.to_datetime(ts, unit="s"))
@@ -71,27 +77,34 @@ def sample_paths(model: str, rows: list, ts: list, future_ts: list, n_paths: int
     return np.round(np.array(out, dtype="float64"), 10).tolist()
 
 
-def describe() -> dict:
-    """Hardware in use and a quick speed measurement (seconds per path per candle, Kronos-small, 512-candle context)."""
+def _synthetic(n: int = LOOKBACK):
     rng = np.random.default_rng(0)
-    close = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, LOOKBACK)))
-    rows = [[c, c * 1.004, c * 0.996, c, 1000.0] for c in close]
-    ts = [1_700_000_000 + 3600 * i for i in range(LOOKBACK)]
-    fut = [ts[-1] + 3600 * (i + 1) for i in range(2)]
-    n = 64 if torch.cuda.is_available() else 8
-    sample_paths("small", rows, ts, fut[:1], 2)  # warm-up
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
+    close = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, n)))
+    rows = [[c * (1 + o), c * 1.004, c * 0.996, c, 1000.0 + 50 * v] for c, o, v in zip(close, rng.normal(0, 0.001, n), rng.random(n))]
+    ts = [1_700_000_000 + 3600 * i for i in range(n)]
+    return rows, ts, lambda steps: [ts[-1] + 3600 * (i + 1) for i in range(steps)]
+
+
+def self_check(model: str = "small", steps: int = 3, n_paths: int = 4) -> dict:
+    """Fast sampler vs the unmodified Kronos sampler from the same random state: do they produce the same paths?"""
+    rows, ts, fut = _synthetic()
+    return fast.verify(predictor(model), rows, ts, fut(steps), n_paths=n_paths)
+
+
+def describe() -> dict:
+    """Hardware in use, a speed measurement, and a live check of the fast sampler against the reference."""
+    rows, ts, fut = _synthetic()
+    sample_paths("small", rows, ts, fut(2), 4)  # warm-up
     t0 = time.time()
-    sample_paths("small", rows, ts, fut, n)
-    if torch.cuda.is_available():
-        torch.cuda.synchronize()
-    flags = ""
+    sample_paths("small", rows, ts, fut(6), 500)
+    t_500x6 = time.time() - t0
+    cpu, flags = "CPU", ""
     try:
-        cpuinfo = open("/proc/cpuinfo").read()
-        flags = " ".join(f for f in ("avx2", "avx512f", "avx512_bf16", "amx_bf16") if f" {f}" in cpuinfo)
+        info = open("/proc/cpuinfo").read()
+        cpu = next((l.split(":", 1)[1].strip() for l in info.splitlines() if l.startswith("model name")), "CPU")
+        flags = " ".join(f for f in ("avx2", "avx512f", "avx512_bf16", "amx_bf16") if f" {f}" in info)
     except OSError:
         pass
-    return {"device": device_name(), "cuda": torch.cuda.is_available(), "cpu": _cpu_model(), "threads": torch.get_num_threads(),
-            "host_cores": os.cpu_count(), "torch": torch.__version__, "cpu_flags": flags,
-            "s_per_path_step": (time.time() - t0) / (n * 2)}
+    return {"device": device_name(), "cuda": torch.cuda.is_available(), "cpu": cpu, "threads": torch.get_num_threads(),
+            "host_cores": os.cpu_count(), "torch": torch.__version__, "cpu_flags": flags, "seconds_500x6": t_500x6,
+            "check": self_check()}

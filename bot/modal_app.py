@@ -1,40 +1,38 @@
 """Kronos Forecast Telegram bot on Modal.
 
-Three pieces, all scale-to-zero:
-  web       - receives Telegram's webhook calls and serves the shareable chart pages
-  process   - handles one update: fetches candles, calls the Forecaster, renders, replies (CPU, pinned to a
-              region so exchanges that block US IPs can be reached)
-  Forecaster- runs Kronos; only alive while forecasts are running. On a GPU by default. Modal only allows GPUs
-              once the account has a payment method, so KRONOS_COMPUTE=cpu deploys a CPU-only variant instead
-              (slower, same results).
+Two pieces, both scale-to-zero (nothing runs, and nothing is billed, while the bot is idle):
+  web     - receives Telegram's webhook calls and serves the shareable chart pages. Light image; answers at once.
+  process - handles one update end to end: fetches candles, samples the paths with Kronos, draws the chart, replies.
+            Pinned to a region so exchanges that block US servers can be reached.
+
+There is no GPU. The prefix-cached sampler (bot/fast.py) produces the reference sampler's paths in about a second
+on two CPU cores, so the bot needs neither a GPU nor a payment method on the Modal account.
 
 Deploy:  modal deploy -m bot.modal_app      (done automatically by .github/workflows/deploy-bot.yml)
 """
 # No "from __future__ import annotations" here: FastAPI must see the real Request type on the route functions.
+import json
 import os
+import threading
 import time
 from pathlib import Path
 
 import modal
 
+from bot import versions
+
 APP_NAME = "kronos-bot"
 REGION = os.environ.get("KRONOS_REGION", "ap")  # where candles are fetched from: "ap", "eu", or a narrower Modal region
-# "gpu" or "cpu". Read from the environment at deploy time and baked into the images, so containers see the same value.
-COMPUTE = "cpu" if os.environ.get("KRONOS_COMPUTE", "gpu").strip().lower() == "cpu" else "gpu"
-USE_GPU = COMPUTE == "gpu"
-CPU_CORES = 8                            # physical cores for the CPU variant
-MAX_WORK = 30000 if USE_GPU else 6000    # largest forecast (paths x candles): keeps one request to a few minutes of compute
+CORES = 2                                       # physical CPU cores for the worker
 DATA = Path("/data")
 
 app = modal.App(APP_NAME)
 secret = modal.Secret.from_name("kronos-bot")  # holds TELEGRAM_TOKEN
 vol = modal.Volume.from_name("kronos-bot-data", create_if_missing=True)
 
-base_image = (
+web_image = (
     modal.Image.debian_slim(python_version="3.12")
-    .pip_install("ccxt>=4.4,<5", "yfinance>=0.2.50,<2", "pandas>=2.2,<4", "numpy<3", "matplotlib>=3.8,<4",
-                 "requests>=2.31,<3", "fastapi[standard]>=0.115,<1")
-    .env({"KRONOS_COMPUTE": COMPUTE})
+    .pip_install(*versions.WEB)
     .add_local_python_source("bot")
 )
 
@@ -49,69 +47,78 @@ def _download_weights() -> None:
         KronosTokenizer.from_pretrained(name)
 
 
-model_image = (
+worker_image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("git")
-    .pip_install("torch==2.6.0", index_url="https://download.pytorch.org/whl/" + ("cu124" if USE_GPU else "cpu"))
-    .pip_install("pandas>=2.2,<4", "numpy<3", "einops>=0.7,<1", "huggingface-hub>=0.20,<3", "safetensors>=0.4,<1", "tqdm<5")
-    .run_commands("git clone --depth 1 https://github.com/shiyu-coder/Kronos /opt/Kronos")
+    .pip_install(versions.TORCH, index_url=versions.TORCH_INDEX)
+    .pip_install(*versions.NUMERICS, *versions.WORKER_EXTRAS)
+    # Model code pinned to the commit bot/fast.py was verified against (see bot/versions.py)
+    .run_commands(f"git clone {versions.KRONOS_REPO} /opt/Kronos && git -C /opt/Kronos checkout -q {versions.KRONOS_COMMIT}")
     .env({"HF_HOME": "/opt/hf", "KRONOS_CODE_DIR": "/opt/Kronos"})
     .run_function(_download_weights)  # weights are baked into the image, so a cold start downloads nothing
-    .env({"HF_HUB_OFFLINE": "1", "KRONOS_COMPUTE": COMPUTE, "KRONOS_THREADS": str(CPU_CORES)})
+    .env({"HF_HUB_OFFLINE": "1", "KRONOS_THREADS": str(CORES)})
     .add_local_python_source("bot")
 )
-# What the Forecaster runs on. The GPU list is a preference order; Modal picks the first type it can start.
-MODEL_RESOURCES = {"gpu": ["L4", "A10G", "T4"]} if USE_GPU else {"cpu": CPU_CORES, "memory": 4096}
 
 
-@app.cls(image=model_image, scaledown_window=20, timeout=900, max_containers=1, **MODEL_RESOURCES)
-class Forecaster:
-    @modal.enter()
-    def load(self) -> None:
+def _forecast(model: str, rows: list, ts: list, future_ts: list, n_paths: int) -> dict:
+    from bot import engine
+    t0 = time.time()
+    paths = engine.sample_paths(model, rows, ts, future_ts, n_paths)
+    return {"paths": paths, "seconds": time.time() - t0, "device": engine.device_name(),
+            "history": engine.history_used(model, len(rows), len(future_ts))}
+
+
+def _warm(model: str) -> None:
+    """Start loading torch and the model in the background, so it is ready by the time the candles have arrived."""
+    def load() -> None:
         from bot import engine
-        self.engine = engine
-        engine.predictor("small")
-
-    @modal.method()
-    def forecast(self, model: str, rows: list, ts: list, future_ts: list, n_paths: int) -> dict:
-        t0 = time.time()
-        paths = self.engine.sample_paths(model, rows, ts, future_ts, n_paths)
-        return {"paths": paths, "seconds": time.time() - t0, "device": self.engine.device_name()}
-
-    @modal.method()
-    def info(self) -> dict:
-        """What this container runs on and how fast it samples; shown by the bot's /diag command."""
-        return self.engine.describe()
+        engine.predictor(model)
+    threading.Thread(target=load, daemon=True).start()
 
 
-def _ctx(base_url: str):
-    from bot import core
-    return core.Ctx(token=os.environ["TELEGRAM_TOKEN"], data_dir=DATA, base_url=base_url.rstrip("/"),
-                    forecast=lambda *a: Forecaster().forecast.remote(*a), info=lambda: Forecaster().info.remote(),
-                    commit=vol.commit, reload=vol.reload, max_work=MAX_WORK, compute=COMPUTE)
+def _describe() -> dict:
+    from bot import engine
+    return engine.describe()
 
 
-@app.function(image=base_image, secrets=[secret], volumes={str(DATA): vol}, region=REGION, timeout=1200, max_containers=3)
+@app.function(image=worker_image, secrets=[secret], volumes={str(DATA): vol}, region=REGION, cpu=CORES, memory=3072,
+              timeout=900, max_containers=3, scaledown_window=60)
 def process(update: dict, base_url: str) -> None:
     from bot import core
-    core.handle_update(_ctx(base_url), update)
+    ctx = core.Ctx(token=os.environ["TELEGRAM_TOKEN"], data_dir=DATA, base_url=base_url.rstrip("/"), forecast=_forecast,
+                   info=_describe, warm=_warm, commit=vol.commit, reload=vol.reload)
+    core.handle_update(ctx, update)
 
 
-@app.function(image=base_image, secrets=[secret], volumes={str(DATA): vol}, scaledown_window=60, max_containers=2)
+@app.function(image=web_image, secrets=[secret], volumes={str(DATA): vol}, scaledown_window=120, max_containers=2)
 @modal.concurrent(max_inputs=30)
 @modal.asgi_app()
 def web():
     from fastapi import FastAPI, HTTPException, Request, Response
     from fastapi.responses import HTMLResponse, PlainTextResponse
 
-    from bot import core, market, page
+    from bot import market, page, store
     from bot.util import webhook_secret
 
     api = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     expected = webhook_secret(os.environ["TELEGRAM_TOKEN"])
+    lock = threading.Lock()  # Volume.reload() must not run while another request has a file open
 
     def base(request: Request) -> str:
         return f"https://{request.headers.get('host', request.url.netloc)}"
+
+    def read(rid: str, ext: str) -> bytes:
+        try:
+            path = store.result_path(DATA, rid, ext)
+        except ValueError:
+            raise HTTPException(404)
+        with lock:
+            if not path.exists():  # results never change once written, so only look again when one is missing
+                vol.reload()
+            if not path.exists():
+                raise HTTPException(404, "Không tìm thấy kết quả này.")
+            return path.read_bytes()
 
     @api.post("/tg")
     async def telegram(request: Request):
@@ -123,22 +130,11 @@ def web():
 
     @api.get("/c/{rid}.png")
     def image(rid: str):
-        ctx = _ctx("")
-        try:
-            vol.reload()
-            return Response(core.result_path(ctx, rid, "png").read_bytes(), media_type="image/png",
-                            headers={"Cache-Control": "public, max-age=86400"})
-        except Exception:
-            raise HTTPException(404)
+        return Response(read(rid, "png"), media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
     @api.get("/c/{rid}", response_class=HTMLResponse)
     def chart(rid: str, request: Request):
-        try:
-            r = core.load_result(_ctx(""), rid)
-        except Exception:
-            r = None
-        if not r:
-            raise HTTPException(404, "Không tìm thấy kết quả này.")
+        r = json.loads(read(rid, "json"))
         return page.build(r, base(request), market.seconds(r["interval"]))
 
     @api.get("/", response_class=PlainTextResponse)

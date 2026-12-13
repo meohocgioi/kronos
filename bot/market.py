@@ -1,7 +1,7 @@
 """Market data for the bot: crypto candles through ccxt (with exchange fallback), everything else from Yahoo Finance.
 
-The data functions mirror kronos_local.py (the PC app); this copy has no torch import so the bot's
-CPU containers start fast.
+The data functions mirror kronos_local.py (the PC app). Nothing heavy is imported at module level
+(ccxt and yfinance load on first use), so the bot's web endpoint starts fast.
 """
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import warnings
 from dataclasses import dataclass
 from datetime import datetime
 
-import ccxt
 import pandas as pd
 
 EXCHANGES = {"BINANCE": "binance", "BYBIT": "bybit", "OKX": "okx", "COINBASE": "coinbase",
@@ -187,6 +186,8 @@ NICE = {"binance": "Binance", "okx": "OKX", "bybit": "Bybit", "bitget": "Bitget"
 
 
 def _exchange(ex_id: str, data_host: bool = False) -> ccxt.Exchange:
+    import ccxt  # imported here, not at the top: it is slow to load and the web endpoint never needs it
+
     ex_id = "gate" if ex_id == "gateio" and not hasattr(ccxt, "gateio") else ex_id
     cfg = {"enableRateLimit": True, "timeout": 15000}
     if os.environ.get("KRONOS_CA_BUNDLE"):  # only needed behind a TLS-inspecting proxy (development sandboxes)

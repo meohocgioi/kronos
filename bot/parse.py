@@ -14,9 +14,9 @@ OTHER_EXCHANGES = set(YAHOO_SUFFIX) | US_EXCHANGES | FX_FEEDS | {"HKEX", "COMEX"
 SPLIT_QUOTES = ["USDT", "USDC", "FDUSD", "USD", "EUR"]
 INTERVALS = ["1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d", "1w"]
 MODELS = ("mini", "small", "base")
-DEFAULT_PATHS, MAX_PATHS = 200, 1000
+DEFAULT_PATHS, MAX_PATHS = 500, 1000
 DEFAULT_STEPS, MAX_STEPS = 6, 200
-MAX_WORK = 30000  # paths x candles; keeps one forecast to a couple of minutes of GPU at most
+MAX_WORK = 30000  # paths x candles; keeps one forecast to well under a minute of CPU
 
 UNIT_WORDS = {"phút": "m", "phut": "m", "min": "m", "giờ": "h", "gio": "h", "tiếng": "h", "tieng": "h", "hour": "h", "hours": "h",
               "ngày": "d", "ngay": "d", "day": "d", "days": "d", "tuần": "w", "tuan": "w", "week": "w", "weeks": "w",

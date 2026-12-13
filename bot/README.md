@@ -1,40 +1,50 @@
 # Kronos Forecast: Telegram bot
 
-A personal Telegram bot that runs Kronos forecasts on a pay-per-second GPU. Nothing runs while it is idle.
-You message it something like `#LTC:Binance H4 500`; it replies with a chart image, the key numbers and a link to
-an interactive chart you can share.
+A personal Telegram bot that runs Kronos forecasts in the cloud, for when your PC is off. You message it something
+like `#LTC:Binance H4 500`; it replies with a chart image, the key numbers, and a link to an interactive chart you
+can share. Nothing runs, and nothing is billed, while the bot is idle.
 
 ## How it runs
 
-Everything is on [Modal](https://modal.com) (`bot/modal_app.py`):
+Everything is on [Modal](https://modal.com) (`bot/modal_app.py`), on CPUs only:
 
 | Part | What it does |
 |---|---|
 | `web` | Receives Telegram's webhook calls and serves the shareable chart pages (`/c/<id>`) |
-| `process` | Handles one message: fetches candles, calls the GPU, draws the chart, replies. Pinned to a region (`KRONOS_REGION`, default `ap`) because some exchanges block US servers |
-| `Forecaster` | Runs Kronos. On a GPU (L4, falling back to A10G or T4) if the Modal account allows GPUs, otherwise on 8 CPU cores. Shuts down 20 s after the last forecast |
-
-**GPU or CPU.** Modal only starts GPUs for accounts that have a payment method on file. The deploy workflow tries
-the GPU version first; if Modal refuses, it deploys the CPU version instead, which gives the same results but is
-slower and is limited to 6,000 path-candles per forecast (30,000 on a GPU). To switch to the GPU later: add a card
-under **Settings → Usage and billing** on modal.com, set the **spend limit** there to $0 if you never want to pay
-beyond the free monthly credits, then re-run the deploy workflow. `/diag` in the bot shows which mode is running
-and how fast it is.
+| `process` | Handles one message: fetches candles, samples the paths with Kronos, draws the chart, replies. Pinned to a region (`KRONOS_REGION`, default `ap`) because some exchanges block US servers |
 
 Crypto candles come from the exchange you name; if it can't be reached the bot tries Binance, OKX, Bybit and others
 in turn and says which one it used. Stocks, forex, indices and futures come from Yahoo Finance.
 
+### Why no GPU is needed
+
+The Kronos reference sampler pushes the whole history through the model again for every path at every step, which
+is why the PC app wants a GPU. But every path shares the same history, and the model is causal, so `bot/fast.py`
+computes the history once and reuses it: each new candle then costs one position of work instead of the whole
+window. 500 paths × 6 candles take about a second on two CPU cores, against minutes for the reference sampler.
+
+This is not an approximation. As long as history + forecast fit in the model's context window (512 candles for
+Kronos-small and Kronos-base), the reference never slides its window, and the fast sampler computes the same thing.
+The bot therefore gives the model the most recent `512 - steps` candles (506 for the default 6-candle forecast).
+`bot/test_fast.py` runs both samplers from the same random state and requires identical paths; the deploy workflow
+runs it before every deploy, and `/diag` in the bot repeats the check on the live server.
+
+The check only holds for the model code and library versions pinned in `bot/versions.py`. If you change them, the
+tests tell you whether the fast sampler still matches.
+
 ## One-time setup
 
 1. In Telegram, message **@BotFather**, send `/newbot`, and copy the token it gives you.
-2. On modal.com: **Settings → API Tokens → New Token**. Copy the token ID and token secret.
+2. On modal.com: **Settings → API Tokens → New Token**. Copy the token ID and token secret. No payment method is
+   needed.
 3. In this repository: **Settings → Secrets and variables → Actions → New repository secret**. Add three secrets:
    `TELEGRAM_TOKEN`, `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`.
 4. Open the **Actions** tab, choose **Deploy Telegram bot**, and press **Run workflow**. The first deploy takes
-   about 5-10 minutes because it builds the GPU image.
-5. Open your bot in Telegram and send `/start`. The first account to do this becomes the owner; the bot ignores everyone else.
+   about 5 minutes.
+5. Open your bot in Telegram and send `/start`. The first account to do this becomes the owner; the bot ignores
+   everyone else.
 
-After that, every push to `main` that touches `bot/` redeploys the bot automatically.
+After that, every push to `main` that touches `bot/` runs the tests and redeploys the bot automatically.
 
 ## Using it
 
@@ -48,11 +58,11 @@ HOSE:HPG D1    NASDAQ:AAPL H1    FX:EURUSD H4    OANDA:XAUUSD D1
 ```
 
 Defaults when you leave something out: USDT pair, perpetual (add `spot` for spot), H4, the next 6 candles,
-200 paths, Kronos-small. Send a `.csv` file with a caption such as `H4 300` to forecast from your own data.
-`/help` shows this in the chat; `/diag` reports which exchanges the server can reach, what hardware runs
-Kronos and how fast it is.
+500 paths, Kronos-small. Send a `.csv` file with a caption such as `H4 300` to forecast from your own data.
+`/help` shows this in the chat. `/diag` reports which exchanges the server can reach, how fast it is, and whether
+the fast sampler still matches the reference.
 
-Limits: up to 1000 paths, 200 candles ahead, and 30,000 path-candles per forecast (6,000 in CPU mode).
+Limits: up to 1000 paths, 200 candles ahead, and 30,000 path-candles per forecast.
 
 ## Changing the region
 
@@ -61,5 +71,10 @@ If `/diag` shows the exchange you want is blocked, add a repository **variable**
 
 ## Testing locally
 
-`python -m pytest bot/test_parse.py` checks the message parser. `bot/core.py` takes its GPU call and storage
-through `Ctx`, so the whole flow can be run on a CPU with a stand-in for Telegram.
+```
+python -m pytest bot/test_parse.py                                   # the message parser
+KRONOS_CODE_DIR=/path/to/Kronos python -m pytest bot/test_fast.py    # fast sampler vs reference (needs torch)
+```
+
+`bot/core.py` takes its sampler and storage through `Ctx`, so the whole flow can also be run with a stand-in for
+Telegram.

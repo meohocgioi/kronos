@@ -54,7 +54,7 @@ th{font:500 11.5px system-ui;color:var(--muted)}
 <button id="z-fc" type="button">Phóng vào dự báo</button><button id="z-all" type="button">Xem toàn bộ</button>
 </div>
 <div class="card"><h2>Dự báo theo từng nến (giờ __TZ__)</h2><div class="tbl"><table><thead><tr><th>Thời điểm</th><th>10%</th><th>Median</th><th>90%</th><th>±</th></tr></thead><tbody>__ROWS__</tbody></table></div></div>
-<div class="foot">Kronos vẽ nhiều đường giá có thể xảy ra cho các nến sắp tới. Đường đậm là median; dải 10–90% chứa 80% số đường. Median gần 0% trong một dải rộng nghĩa là model không thấy lợi thế. Model chỉ dùng giá và khối lượng. __DISC__<br>Tạo lúc __CREATED__ · __MODEL__ · __PATHS__ paths · nguồn dữ liệu: __SOURCE__</div>
+<div class="foot">Kronos vẽ nhiều đường giá có thể xảy ra cho các nến sắp tới. Đường đậm là median; dải 10–90% chứa 80% số đường. Median gần 0% trong một dải rộng nghĩa là model không thấy lợi thế. Model chỉ dùng giá và khối lượng. __DISC__<br>Tạo lúc __CREATED__ · __MODEL__ · __PATHS__ paths · __HIST__ nến lịch sử · nguồn dữ liệu: __SOURCE__</div>
 </div>
 <script src="https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
 <script>
@@ -132,7 +132,7 @@ def build(r: dict, base_url: str, interval_s: int) -> str:
         "__IMG__": f"{base_url}/c/{r['id']}.png", "__VCLS__": "up" if r["leans"] > 0 else "down" if r["leans"] < 0 else "",
         "__VERDICT__": html.escape(r["verdict"]), "__STATS__": stats_html, "__ROWS__": rows, "__TZ__": html.escape(r["tz"]),
         "__DISC__": DISCLAIMER, "__CREATED__": r["created"], "__MODEL__": r["model"], "__PATHS__": str(r["paths_n"]),
-        "__SOURCE__": html.escape(r["source"]), "__JSON__": json.dumps(data, separators=(",", ":")).replace("</", "<\\/"),
+        "__SOURCE__": html.escape(r["source"]), "__HIST__": str(r.get("history", len(r["candles"]))), "__JSON__": json.dumps(data, separators=(",", ":")).replace("</", "<\\/"),
     }
     out = TEMPLATE
     for k, v in rep.items():

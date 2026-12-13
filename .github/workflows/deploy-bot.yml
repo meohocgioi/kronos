@@ -19,9 +19,6 @@ jobs:
       MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       KRONOS_REGION: ${{ vars.KRONOS_REGION || 'ap' }}
-      # auto: use a GPU if the Modal account allows it, otherwise deploy the CPU variant. Set the repository
-      # variable KRONOS_COMPUTE to "gpu" or "cpu" to force one.
-      COMPUTE_CHOICE: ${{ vars.KRONOS_COMPUTE || 'auto' }}
     steps:
       - name: Check that the three secrets exist
         run: |
@@ -37,25 +34,23 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Test (message parser, and the fast sampler against the unmodified Kronos sampler)
+        env:
+          MODAL_TOKEN_ID: ""
+          MODAL_TOKEN_SECRET: ""
+          TELEGRAM_TOKEN: ""
+        run: |
+          v() { python -c "from bot import versions as v; x = v.$1; print(x if isinstance(x, str) else ' '.join(x))"; }
+          pip install -q "$(v TORCH)" --index-url "$(v TORCH_INDEX)"
+          pip install -q $(v NUMERICS) pytest
+          git clone -q "$(v KRONOS_REPO)" "$RUNNER_TEMP/Kronos"
+          git -C "$RUNNER_TEMP/Kronos" checkout -q "$(v KRONOS_COMMIT)"
+          KRONOS_CODE_DIR="$RUNNER_TEMP/Kronos" python -m pytest -q bot/test_parse.py bot/test_fast.py
       - name: Install Modal
-        run: pip install "modal>=1.1,<2" "requests>=2.31,<3"
+        run: pip install -q "modal>=1.1,<2" "requests>=2.31,<3"
       - name: Store the bot token in Modal
         run: modal secret create kronos-bot TELEGRAM_TOKEN="$TELEGRAM_TOKEN" --force
       - name: Deploy
-        run: |
-          set -o pipefail  # so a failed "modal deploy | tee" counts as failed
-          if [ "$COMPUTE_CHOICE" = "cpu" ]; then
-            KRONOS_COMPUTE=cpu modal deploy -m bot.modal_app
-            mode=cpu
-          elif KRONOS_COMPUTE=gpu modal deploy -m bot.modal_app 2>&1 | tee deploy.log; then
-            mode=gpu
-          elif [ "$COMPUTE_CHOICE" = "auto" ] && grep -qi "payment method" deploy.log; then
-            echo "::warning::Modal only allows GPUs on accounts with a payment method. Deploying the CPU variant instead."
-            KRONOS_COMPUTE=cpu modal deploy -m bot.modal_app
-            mode=cpu
-          else
-            exit 1
-          fi
-          echo "Deployed in $mode mode" | tee -a "$GITHUB_STEP_SUMMARY"
+        run: modal deploy -m bot.modal_app
       - name: Connect Telegram to the bot
         run: python -m bot.set_webhook
