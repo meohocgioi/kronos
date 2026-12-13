@@ -6,16 +6,10 @@ model and the tokenizer's decoder are causal: what they compute for a history ca
 comes after it. So the history's attention keys/values are computed ONCE here and reused; each new candle
 then costs one position of work instead of the whole window.
 
-That reuse is exact (up to floating-point rounding) as long as the window never slides, i.e. history + forecast
-fit inside the model's context. So `sample` normalises and tokenises every candle it is given exactly as the
-reference does, and then lets the model work on the most recent `max_context - steps` history tokens. That is the
-window the reference itself ends up with at its last step; at earlier steps the reference still sees up to
-`steps` older candles that this sampler has already dropped. When the history is short enough that nothing needs
-dropping, the two are the same computation.
-
-`reference_tail` runs the reference's own inference loop on that same token window, and `verify` requires
-identical paths from the same random state (plus identity with the public predict_batch API whenever nothing is
-dropped).
+This is exact (up to floating-point rounding) as long as history + forecast fit inside the model's context
+window, because then the reference never slides its window either. `sample` therefore keeps the most recent
+`max_context - steps` candles: its output equals the reference run on that same trimmed history.
+`verify` checks that claim on real numbers.
 """
 from __future__ import annotations
 
@@ -26,14 +20,14 @@ import pandas as pd
 import torch
 import torch.nn.functional as F
 
-from model.kronos import auto_regressive_inference, calc_time_stamps, sample_from_logits
+from model.kronos import calc_time_stamps, sample_from_logits
 
 MIN_HISTORY = 64
 CACHE_BUDGET = 100e6  # floats (400 MB); bounds the per-chunk memory of generated-candle caches and attention scores
 
 
 def history_length(n_rows: int, max_context: int, steps: int) -> int:
-    """How many of the most recent history tokens the model works on: all of them if they leave room for the forecast."""
+    """How many of the most recent candles the model is given."""
     return min(n_rows, max_context - steps)
 
 
@@ -110,11 +104,17 @@ def _suffix_block(block, x, kp, vp, kg, vg, g: int, cos, sin, pos: int) -> torch
     return x + block.ffn(block.norm2(x))
 
 
-def prepare(rows, ts, future_ts, clip: float):
-    """Normalise exactly like KronosPredictor.predict_batch: mean and standard deviation over all the candles given."""
+def prepare(rows, ts, future_ts, max_context: int, clip: float):
+    """Normalise exactly like KronosPredictor.predict_batch, on the most recent candles that fit the window."""
+    steps = len(future_ts)
+    rows = np.asarray(rows, dtype=np.float64)
+    hist = history_length(len(rows), max_context, steps)
+    if hist < MIN_HISTORY:
+        raise ValueError(f"{steps} candles ahead leaves only {hist} candles of history in a {max_context}-candle window")
+    rows, ts = rows[-hist:], list(ts)[-hist:]
     # Built through pandas on purpose, with the reference's own expressions: the float32 mean/std depend on the
     # array's memory layout (summation order), and on low-volatility series that last digit is visible in the logits.
-    df = pd.DataFrame(np.asarray(rows, dtype=np.float64), columns=["open", "high", "low", "close", "volume"], dtype="float64")
+    df = pd.DataFrame(rows, columns=["open", "high", "low", "close", "volume"], dtype="float64")
     df["amount"] = df["volume"] * df[["open", "high", "low", "close"]].mean(axis=1)
     x = df[["open", "high", "low", "close", "volume", "amount"]].values.astype(np.float32)
     if np.isnan(x).any():
@@ -125,28 +125,18 @@ def prepare(rows, ts, future_ts, clip: float):
     return x, stamp(ts), stamp(future_ts), mean, std
 
 
-def _window(predictor, rows, ts, future_ts):
-    """Tensors for the history window the model works on: (tokens pre, tokens post, stamps, future stamps, x, mean, std)."""
-    tok, dev, steps = predictor.tokenizer, predictor.device, len(future_ts)
-    x, x_stamp, y_stamp, mean, std = prepare(rows, ts, future_ts, predictor.clip)
-    hist = history_length(x.shape[0], predictor.max_context, steps)
-    if hist < MIN_HISTORY:
-        raise ValueError(f"{steps} candles ahead leaves only {hist} candles of history in a {predictor.max_context}-candle window")
-    xt = torch.clip(torch.from_numpy(x[None]).to(dev), -predictor.clip, predictor.clip)
-    # Tokens for every candle given, as the reference computes them; the model then gets the most recent `hist`.
-    pre, post = tok.encode(xt, half=True)
-    xs, ys = torch.from_numpy(x_stamp[None, -hist:]).to(dev), torch.from_numpy(y_stamp[None]).to(dev)
-    return pre[:, -hist:].contiguous(), post[:, -hist:].contiguous(), xs, ys, xt[:, -hist:], mean, std
-
-
 @torch.no_grad()
 def sample(predictor, rows, ts, future_ts, n_paths: int, T: float = 1.0, top_k: int = 0, top_p: float = 0.9,
            chunk: int | None = None) -> np.ndarray:
     """rows: [[open, high, low, close, volume], ...]; ts / future_ts: epoch seconds. Returns closes [n_paths, steps]."""
-    model, tok = predictor.model, predictor.tokenizer
+    model, tok, dev = predictor.model, predictor.tokenizer, predictor.device
     steps = len(future_ts)
-    pre, post, xs, ys, _, mean, std = _window(predictor, rows, ts, future_ts)  # history tokens, [1, hist] each
-    hist = pre.shape[1]
+    x, x_stamp, y_stamp, mean, std = prepare(rows, ts, future_ts, predictor.max_context, predictor.clip)
+    hist = x.shape[0]
+    xt = torch.clip(torch.from_numpy(x[None]).to(dev), -predictor.clip, predictor.clip)
+    xs, ys = torch.from_numpy(x_stamp[None]).to(dev), torch.from_numpy(y_stamp[None]).to(dev)
+
+    pre, post = tok.encode(xt, half=True)  # history tokens, [1, hist] each
 
     # History through the main transformer, once.
     cos_m, sin_m = _rope(model.transformer[0].self_attn.rotary.inv_freq, hist + steps)
@@ -219,54 +209,21 @@ def sample(predictor, rows, ts, future_ts, n_paths: int, T: float = 1.0, top_k: 
     return np.concatenate(closes).astype(np.float64) * (float(std[3]) + 1e-5) + float(mean[3])
 
 
-class _SameWindow:
-    """The reference tokenizer, except that encode() hands back the history tokens chosen by `_window`."""
-
-    def __init__(self, tok, pre, post):
-        self.tok, self.pre, self.post = tok, pre, post
-
-    def encode(self, x, half=False):
-        return [self.pre.repeat(x.size(0), 1), self.post.repeat(x.size(0), 1)]
-
-    def decode(self, x, half=False):
-        return self.tok.decode(x, half)
-
-
-@torch.no_grad()
-def reference_tail(predictor, rows, ts, future_ts, n_paths: int, T: float = 1.0, top_k: int = 0, top_p: float = 0.9) -> np.ndarray:
-    """What `sample` must reproduce: the reference's own loop (auto_regressive_inference) on the same token window. Slow."""
-    steps = len(future_ts)
-    pre, post, xs, ys, x_tail, mean, std = _window(predictor, rows, ts, future_ts)
-    rep = lambda t: t.repeat(n_paths, 1, 1)
-    preds = auto_regressive_inference(_SameWindow(predictor.tokenizer, pre, post), predictor.model, rep(x_tail), rep(xs), rep(ys),
-                                      predictor.max_context, steps, predictor.clip, T, top_k, top_p, sample_count=1, verbose=False)
-    return preds[:, -steps:, 3].astype(np.float64) * (float(std[3]) + 1e-5) + float(mean[3])
-
-
-def _compare(a: np.ndarray, b: np.ndarray) -> tuple[int, float]:
-    rel = np.abs(a - b) / np.maximum(np.abs(b), 1e-12)
-    return int(np.all(rel < 1e-4, axis=1).sum()), float(rel.max())
-
-
 @torch.no_grad()
 def verify(predictor, rows, ts, future_ts, n_paths: int = 8, seed: int = 0) -> dict:
-    """Run the reference's loop and this sampler from the same random state on the same window; compare the paths.
-
-    When no history has to be dropped, the public API (KronosPredictor.predict_batch) is compared as well.
-    """
+    """Run the reference sampler and this one from the same random state on the same trimmed history; compare closes."""
     steps = len(future_ts)
     hist = history_length(len(rows), predictor.max_context, steps)
+    rows, ts = list(rows)[-hist:], list(ts)[-hist:]
+    df = pd.DataFrame(rows, columns=["open", "high", "low", "close", "volume"], dtype="float64")
+    x_ts, y_ts = pd.Series(pd.to_datetime(ts, unit="s")), pd.Series(pd.to_datetime(list(future_ts), unit="s"))
     torch.manual_seed(seed)
-    ref = reference_tail(predictor, rows, ts, future_ts, n_paths)
+    ref = predictor.predict_batch([df] * n_paths, [x_ts] * n_paths, [y_ts] * n_paths, pred_len=steps, T=1.0, top_p=0.9,
+                                  sample_count=1, verbose=False)
+    ref = np.array([r["close"].to_numpy() for r in ref], dtype="float64")
     torch.manual_seed(seed)
     fast = sample(predictor, rows, ts, future_ts, n_paths, chunk=n_paths)
-    same, worst = _compare(fast, ref)
-    out = {"paths": n_paths, "steps": steps, "history": hist, "dropped": len(rows) - hist, "identical_paths": same, "max_rel_diff": worst}
-    if hist == len(rows):
-        df = pd.DataFrame(np.asarray(rows, dtype=np.float64), columns=["open", "high", "low", "close", "volume"], dtype="float64")
-        x_ts, y_ts = pd.Series(pd.to_datetime(list(ts), unit="s")), pd.Series(pd.to_datetime(list(future_ts), unit="s"))
-        torch.manual_seed(seed)
-        api = predictor.predict_batch([df] * n_paths, [x_ts] * n_paths, [y_ts] * n_paths, pred_len=steps, T=1.0, top_p=0.9,
-                                      sample_count=1, verbose=False)
-        out["identical_to_public_api"], _ = _compare(fast, np.array([r["close"].to_numpy() for r in api], dtype="float64"))
-    return out
+    rel = np.abs(fast - ref) / np.maximum(np.abs(ref), 1e-12)
+    same = np.all(rel < 1e-4, axis=1)
+    return {"paths": n_paths, "steps": steps, "history": hist, "identical_paths": int(same.sum()),
+            "max_rel_diff": float(rel[same].max()) if same.any() else None, "max_rel_diff_all": float(rel.max())}
