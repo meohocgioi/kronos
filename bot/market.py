@@ -36,6 +36,10 @@ YAHOO_IV = {"1m": ("1m", "7d"), "5m": ("5m", "60d"), "15m": ("15m", "60d"), "30m
             "1h": ("60m", "730d"), "4h": ("60m", "730d"), "1d": ("1d", "10y"), "1w": ("1wk", "max")}
 
 
+class DataError(Exception):
+    """A problem the user can fix (bad symbol, no data); the message is shown to them."""
+
+
 @dataclass
 class Market:
     df: pd.DataFrame   # timestamps are the exchange's local wall-clock time, tz-naive
@@ -46,16 +50,17 @@ class Market:
 
 
 def seconds(s: str) -> int:
-    m = re.fullmatch(r"(\d+)([mhdwM])", s.strip() if s[-1] == "M" else s.strip().lower())
+    s = str(s or "").strip()
+    m = re.fullmatch(r"(\d+)([mhdwM])", s if s.endswith("M") else s.lower())
     if not m:
-        raise SystemExit(f"Bad duration '{s}'. Use forms like 1m, 5m, 15m, 1h, 4h, 1d, 1w.")
+        raise DataError(f"Khoảng thời gian “{s}” không hợp lệ. Dùng dạng 15m, 1h, 4h, 1d, 1w.")
     return int(m.group(1)) * UNITS[m.group(2)]
 
 
 def fetch(ex: ccxt.Exchange, sym: str, tf: str, n: int) -> pd.DataFrame:
     ex.load_markets()
     if sym not in ex.markets:
-        raise SystemExit(f"{ex.id} has no market {sym}")
+        raise DataError(f"không có cặp {sym}")
     tf_ms = seconds(tf) * 1000
     since = ex.milliseconds() - (n + 2) * tf_ms
     rows: list = []
@@ -68,7 +73,7 @@ def fetch(ex: ccxt.Exchange, sym: str, tf: str, n: int) -> pd.DataFrame:
         if len(batch) < 2 or since > ex.milliseconds():
             break
     if len(rows) < 64:
-        raise SystemExit(f"Only {len(rows)} candles returned for {sym} {tf}")
+        raise DataError(f"chỉ có {len(rows)} nến {tf} cho {sym}")
     df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
     df["timestamps"] = pd.to_datetime(df["ts"], unit="ms")
     return df.iloc[:-1].tail(n).reset_index(drop=True)  # drop the still-forming candle
@@ -97,24 +102,23 @@ def to_yahoo(tv: str) -> tuple[str, str]:
     if ex in YAHOO_SUFFIX:
         return tk + YAHOO_SUFFIX[ex], ""
     if ex in ("HNX", "UPCOM"):
-        raise SystemExit(f"Yahoo Finance doesn't carry {ex} stocks. Export the chart from TradingView and use a CSV file instead.")
-    raise SystemExit(f"Unknown exchange {ex}. Use a crypto exchange ({', '.join(EXCHANGES)}), a stock exchange "
-                     f"(HOSE, NASDAQ, NYSE, LSE, TSE, HKEX, ...), FX:EURUSD, or type a Yahoo Finance ticker such as "
-                     f"HPG.VN, AAPL, EURUSD=X, GC=F or ^GSPC.")
+        raise DataError(f"Yahoo Finance không có cổ phiếu sàn {ex}. Bạn xuất dữ liệu biểu đồ từ TradingView rồi gửi file CSV cho bot nhé.")
+    raise DataError(f"Mình chưa biết sàn {ex}. Dùng sàn crypto ({', '.join(EXCHANGES)}), sàn chứng khoán "
+                    f"(HOSE, NASDAQ, NYSE, LSE, TSE, HKEX…), FX:EURUSD, hoặc mã Yahoo Finance như HPG.VN, AAPL, EURUSD=X, GC=F, ^GSPC.")
 
 
 def fetch_yahoo(ticker: str, tf: str, n: int) -> tuple[pd.DataFrame, str]:
     import yfinance as yf
 
     if tf not in YAHOO_IV:
-        raise SystemExit(f"Interval {tf} isn't available for stocks/forex. Use one of {', '.join(YAHOO_IV)}.")
+        raise DataError(f"Khung nến {tf} không có cho cổ phiếu/forex. Dùng một trong: {', '.join(YAHOO_IV)}.")
     yiv, period = YAHOO_IV[tf]
     t = yf.Ticker(ticker)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # yfinance's own pandas deprecation noise
         d = t.history(period=period, interval=yiv, auto_adjust=False, actions=False)
     if d is None or d.empty:
-        raise SystemExit(f"Yahoo Finance returned no {tf} candles for {ticker}. Check the ticker on finance.yahoo.com.")
+        raise DataError(f"Yahoo Finance không trả về nến {tf} nào cho {ticker}. Bạn kiểm tra lại mã trên finance.yahoo.com nhé.")
     tz = d.index.tz
     off = d.index[-1].strftime("%z") or "+0000"
     d.index = d.index.tz_localize(None)  # exchange-local wall clock
@@ -150,8 +154,8 @@ def fetch_yahoo(ticker: str, tf: str, n: int) -> tuple[pd.DataFrame, str]:
 
     d = d.tail(n).reset_index(names="timestamps")
     if len(d) < 64:
-        raise SystemExit(f"Yahoo Finance has only {len(d)} {tf} candles for {ticker}; Kronos needs at least 64. "
-                         f"Try another interval, or export the chart from TradingView and use a CSV file.")
+        raise DataError(f"Yahoo Finance chỉ có {len(d)} nến {tf} cho {ticker}; Kronos cần ít nhất 64. "
+                        f"Bạn thử khung nến khác, hoặc xuất dữ liệu từ TradingView rồi gửi file CSV.")
     return d, f"UTC{off[:3]}:{off[3:]}"
 
 
@@ -162,7 +166,7 @@ def load_csv(path: str, n: int) -> pd.DataFrame:
     df.columns = [c.strip().lower() for c in df.columns]
     tcol = next((c for c in ("timestamps", "time", "date", "datetime", "ts") if c in df.columns), None)
     if not tcol or not {"open", "high", "low", "close"} <= set(df.columns):
-        raise SystemExit("CSV needs a time column and open, high, low, close columns")
+        raise DataError("File CSV cần có cột thời gian (time/date) và các cột open, high, low, close.")
     t = df[tcol]
     if pd.api.types.is_numeric_dtype(t):
         df["timestamps"] = pd.to_datetime(t, unit="ms" if t.iloc[-1] > 1e11 else "s")
@@ -171,10 +175,6 @@ def load_csv(path: str, n: int) -> pd.DataFrame:
     if "volume" not in df.columns:
         df["volume"] = 0.0
     return df[["timestamps", "open", "high", "low", "close", "volume"]].sort_values("timestamps").tail(n).reset_index(drop=True)
-
-
-class DataError(Exception):
-    """A problem the user can fix (bad symbol, no data); the message is shown to them."""
 
 
 # Order tried when the requested exchange can't serve the pair (blocked region, pair not listed).
@@ -212,7 +212,7 @@ def load_crypto(base: str, quote: str, perp: bool, preferred: str | None, tf: st
                 sym = f"{base}/{q}:{q}" if perp else f"{base}/{q}"
                 try:
                     df = fetch(_exchange(ex_id, data_host), sym, tf, n)
-                except SystemExit as e:        # pair not listed / too few candles
+                except DataError as e:         # pair not listed / too few candles
                     attempts.append(f"{NICE.get(ex_id, ex_id)}: {e}")
                     continue
                 except Exception as e:         # blocked region, network, unsupported timeframe
@@ -228,11 +228,8 @@ def load_crypto(base: str, quote: str, perp: bool, preferred: str | None, tf: st
 
 
 def load_yahoo(tv_symbol: str, tf: str, n: int) -> Market:
-    try:
-        ticker, note = to_yahoo(tv_symbol)
-        df, tz = fetch_yahoo(ticker, tf, n)
-    except SystemExit as e:
-        raise DataError(str(e))
+    ticker, note = to_yahoo(tv_symbol)
+    df, tz = fetch_yahoo(ticker, tf, n)
     m = Market(df, f"Yahoo Finance {ticker}" + (f" ({note})" if note else ""), tz, False)
     m.label = tv_symbol
     return m

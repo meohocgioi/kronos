@@ -27,8 +27,9 @@ CORES = 2                                       # physical CPU cores for the wor
 DATA = Path("/data")
 
 app = modal.App(APP_NAME)
-secret = modal.Secret.from_name("kronos-bot")  # holds TELEGRAM_TOKEN
+secret = modal.Secret.from_name("kronos-bot")  # holds TELEGRAM_TOKEN (and OWNER_ID, if the owner is forced)
 vol = modal.Volume.from_name("kronos-bot-data", create_if_missing=True)
+seen = modal.Dict.from_name("kronos-bot-seen-updates", create_if_missing=True)  # Telegram update ids already taken
 
 web_image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -86,9 +87,45 @@ def _describe() -> dict:
               timeout=900, max_containers=3, scaledown_window=60)
 def process(update: dict, base_url: str) -> None:
     from bot import core
+    owner = os.environ.get("OWNER_ID", "").strip()
     ctx = core.Ctx(token=os.environ["TELEGRAM_TOKEN"], data_dir=DATA, base_url=base_url.rstrip("/"), forecast=_forecast,
-                   info=_describe, warm=_warm, commit=vol.commit, reload=vol.reload)
+                   info=_describe, warm=_warm, commit=vol.commit, reload=vol.reload, owner=int(owner) if owner.isdigit() else None)
     core.handle_update(ctx, update)
+
+
+@app.function(image=worker_image, region=REGION, cpu=CORES, memory=3072, timeout=900)
+def smoke() -> dict:
+    """The worker checks itself in its real environment, without Telegram: sampler vs reference, exchanges, one forecast."""
+    from bot import core, engine, market, render
+
+    ctx = core.Ctx(token="", data_dir=Path("/tmp/smoke"), base_url="", forecast=_forecast, info=_describe)
+    lines = core.diag_lines(ctx)
+    out = {"lines": lines, "ok": any(l.startswith("✅ So với Kronos gốc") for l in lines)}
+    try:  # one complete forecast, as a message would trigger it
+        t0 = time.time()
+        mk = market.load_crypto("BTC", "USDT", True, None, "4h", core.LOOKBACK)
+        t1 = time.time()
+        future = market.future_index(mk.df["timestamps"], 4 * 3600, True, steps=6)
+        f = _forecast("small", mk.df[["open", "high", "low", "close", "volume"]].values.tolist(),
+                      [render.epoch(t) for t in mk.df["timestamps"]], [render.epoch(t) for t in future], 500)
+        r = render.summarize("smoke", {"interval": "4h", "model": "small"}, mk, future, f["paths"], f["seconds"], f["device"])
+        t2 = time.time()
+        img = render.png(r, 4 * 3600)
+        lines.append(f"Dự báo thử BTC H4 từ {mk.source}: lấy dữ liệu {t1 - t0:.1f}s, Kronos {f['seconds']:.1f}s, vẽ ảnh {time.time() - t2:.1f}s "
+                     f"({len(img) // 1024} KB) → median {(r['p50'][-1] / r['last'] - 1) * 100:+.2f}%, {r['up_pct']:.0f}% paths tăng")
+    except Exception as e:
+        lines.append(f"❌ Dự báo thử BTC H4: {type(e).__name__}: {str(e)[:300]}")
+    lines.append(f"Models: " + ", ".join(f"{k} (ngữ cảnh {v[2]})" for k, v in engine.MODELS.items()))
+    return out
+
+
+@app.local_entrypoint()
+def check() -> None:
+    """`modal run -m bot.modal_app::check`: run the smoke test on Modal and fail if the sampler check fails."""
+    out = smoke.remote()
+    print("\n".join(out["lines"]))
+    if not out["ok"]:
+        raise SystemExit("The fast sampler does not match the Kronos reference on the worker. Not deploying.")
 
 
 @app.function(image=web_image, secrets=[secret], volumes={str(DATA): vol}, scaledown_window=120, max_containers=2)
@@ -125,7 +162,22 @@ def web():
         if request.headers.get("x-telegram-bot-api-secret-token") != expected:
             raise HTTPException(403)
         update = await request.json()
-        await process.spawn.aio(update, base(request))  # answer Telegram at once; the work continues in the background
+        # Telegram re-sends an update when it doesn't get an answer in time; take each update id only once.
+        key = f"u{update.get('update_id')}"
+        try:
+            fresh = await seen.put.aio(key, 1, skip_if_exists=True)
+        except Exception:
+            fresh = True  # de-duplication is best effort; a working bot matters more
+        if not fresh:
+            return {"ok": True}
+        try:
+            await process.spawn.aio(update, base(request))  # answer Telegram at once; the work continues in the background
+        except Exception:
+            try:
+                await seen.pop.aio(key)  # let Telegram's retry through
+            except Exception:
+                pass
+            raise
         return {"ok": True}
 
     @api.get("/c/{rid}.png")

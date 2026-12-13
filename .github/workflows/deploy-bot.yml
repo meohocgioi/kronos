@@ -19,6 +19,9 @@ jobs:
       MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       KRONOS_REGION: ${{ vars.KRONOS_REGION || 'ap' }}
+      # Optional repository variable: a Telegram user id that is always the bot's owner. Without it, the first
+      # account to send /start becomes the owner.
+      KRONOS_OWNER_ID: ${{ vars.KRONOS_OWNER_ID }}
     steps:
       - name: Check that the three secrets exist
         run: |
@@ -49,7 +52,12 @@ jobs:
       - name: Install Modal
         run: pip install -q "modal>=1.1,<2" "requests>=2.31,<3"
       - name: Store the bot token in Modal
-        run: modal secret create kronos-bot TELEGRAM_TOKEN="$TELEGRAM_TOKEN" --force
+        run: |
+          args=(TELEGRAM_TOKEN="$TELEGRAM_TOKEN")
+          if [ -n "$KRONOS_OWNER_ID" ]; then args+=(OWNER_ID="$KRONOS_OWNER_ID"); fi
+          modal secret create kronos-bot "${args[@]}" --force
+      - name: Check the worker on Modal (sampler vs reference, exchanges, one forecast)
+        run: modal run -m bot.modal_app::check
       - name: Deploy
         run: modal deploy -m bot.modal_app
       - name: Connect Telegram to the bot

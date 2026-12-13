@@ -18,7 +18,7 @@ from typing import Callable
 import requests
 
 from . import market, render, store
-from .parse import DEFAULT_STEPS, MAX_STEPS, MAX_WORK, TF_LABEL, ParseError, Req, parse
+from .parse import DEFAULT_STEPS, INTERVALS, MAX_PATHS, MAX_STEPS, MAX_WORK, TF_LABEL, ParseError, Req, parse
 
 LOOKBACK = 512
 HELP = """<b>Kronos Forecast</b> — gõ mã để xem dự báo.
@@ -53,6 +53,7 @@ class Ctx:
     info: Callable[[], dict] | None = None          # hardware, speed and a self-check of the sampler (for /diag)
     warm: Callable[[str], None] | None = None       # start loading a model in the background
     max_work: int = MAX_WORK                        # largest paths x candles one request may ask for
+    owner: int | None = None                        # force this Telegram user id as the owner (else: first /start)
     commit: Callable[[], None] = lambda: None       # persist data_dir
     reload: Callable[[], None] = lambda: None       # refresh data_dir before reading
     api: str = "https://api.telegram.org"
@@ -131,8 +132,10 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
         if req.kind == "csv":
             try:
                 mk = market.Market(market.load_csv(io.StringIO(csv_text), LOOKBACK), "file CSV", "UTC", False, "CSV")
-            except SystemExit as e:
-                raise market.DataError(str(e))
+            except market.DataError:
+                raise
+            except Exception as e:  # not a table, wrong separator, unreadable dates...
+                raise market.DataError(f"Không đọc được file CSV ({type(e).__name__}). File cần các cột time, open, high, low, close.")
             if len(mk.df) < 64:
                 raise market.DataError(f"File chỉ có {len(mk.df)} nến; Kronos cần ít nhất 64.")
         elif req.kind == "yahoo":
@@ -185,14 +188,14 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
 
 # ---------------------------------------------------------------- diagnostics
 
-def diag(ctx: Ctx, chat_id: int) -> None:
-    tg(ctx, "sendMessage", chat_id=chat_id, text="Đang kiểm tra, chờ khoảng nửa phút…")
+def diag_lines(ctx: Ctx) -> list[str]:
+    """What the server is, how fast it samples, whether the fast sampler matches the reference, and what it can reach."""
     lines = [f"Khu vực máy chủ: {os.environ.get('MODAL_REGION', 'không rõ')}"]
     if ctx.info:
         try:
             i = ctx.info()
             c = i.get("check") or {}
-            ok = c.get("identical_paths") == c.get("paths")
+            ok = c.get("paths") and c.get("identical_paths") == c.get("paths")
             lines.append(f"Máy chạy Kronos: {i['device']} · {i.get('cpu', '')}")
             lines.append(f"Tốc độ: 500 paths × 6 nến trong {i['seconds_500x6']:.1f} giây (torch {i.get('torch')}, "
                          f"{i.get('threads')} luồng / {i.get('host_cores')} lõi máy chủ)")
@@ -208,16 +211,23 @@ def diag(ctx: Ctx, chat_id: int) -> None:
     for ex_id, sym in (("binance", "BTC/USDT:USDT"), ("binance", "BTC/USDT"), ("okx", "BTC/USDT:USDT"), ("bybit", "BTC/USDT:USDT")):
         name = f"{market.NICE[ex_id]} {'perp' if ':' in sym else 'spot'}"
         try:
+            t0 = time.time()
             df = market.fetch(market._exchange(ex_id), sym, "4h", 70)
-            lines.append(f"✅ {name}: {len(df)} nến")
-        except BaseException as e:
+            lines.append(f"✅ {name}: {len(df)} nến ({time.time() - t0:.1f}s)")
+        except Exception as e:
             lines.append(f"❌ {name}: {type(e).__name__}")
     try:
+        t0 = time.time()
         mk = market.load_yahoo("NASDAQ:AAPL", "1d", 70)
-        lines.append(f"✅ Yahoo Finance: {len(mk.df)} nến")
-    except BaseException as e:
+        lines.append(f"✅ Yahoo Finance: {len(mk.df)} nến ({time.time() - t0:.1f}s)")
+    except Exception as e:
         lines.append(f"❌ Yahoo Finance: {type(e).__name__}")
-    tg(ctx, "sendMessage", chat_id=chat_id, text="\n".join(lines))
+    return lines
+
+
+def diag(ctx: Ctx, chat_id: int) -> None:
+    tg(ctx, "sendMessage", chat_id=chat_id, text="Đang kiểm tra, chờ khoảng nửa phút…")
+    tg(ctx, "sendMessage", chat_id=chat_id, text="\n".join(diag_lines(ctx)))
 
 
 # ---------------------------------------------------------------- updates
@@ -226,13 +236,15 @@ def handle_update(ctx: Ctx, update: dict) -> None:
     cb = update.get("callback_query")
     msg = update.get("message") or (cb or {}).get("message") or {}
     user = (cb or update.get("message") or {}).get("from") or {}
-    chat_id = (msg.get("chat") or {}).get("id")
-    if not chat_id or not user.get("id") or (msg.get("chat") or {}).get("type") != "private":
-        return
+    chat = msg.get("chat") or {}
+    chat_id = chat.get("id")
+    if not chat_id or not user.get("id") or chat.get("type") != "private":
+        return  # only one-to-one chats; groups and channels are ignored
 
     state = load_state(ctx)
-    text = (update.get("message") or {}).get("text", "").strip()
-    if not state.get("owner_id"):
+    owner = ctx.owner or state.get("owner_id")
+    text = ((update.get("message") or {}).get("text") or "").strip()
+    if not owner:
         if text.startswith("/start"):
             save_state(ctx, {**state, "owner_id": user["id"]})
             tg(ctx, "sendMessage", chat_id=chat_id, parse_mode="HTML",
@@ -240,38 +252,51 @@ def handle_update(ctx: Ctx, update: dict) -> None:
         else:
             tg(ctx, "sendMessage", chat_id=chat_id, text="Gõ /start để bắt đầu.")
         return
-    if user["id"] != state["owner_id"]:
+    if user["id"] != owner:
         if text.startswith("/start"):
-            tg(ctx, "sendMessage", chat_id=chat_id, text="Đây là bot riêng, không nhận lệnh từ tài khoản khác.")
+            tg(ctx, "sendMessage", chat_id=chat_id,
+               text=f"Đây là bot riêng, không nhận lệnh từ tài khoản khác.\n(ID Telegram của bạn: {user['id']})")
         return
 
+    try:
+        _route(ctx, update, chat_id, text)
+    except Exception as e:  # never leave the owner without an answer
+        traceback.print_exc()
+        tg(ctx, "sendMessage", chat_id=chat_id, text=f"❌ Có lỗi ngoài dự kiến: {type(e).__name__}: {str(e)[:300]}\nBạn thử lại nhé.")
+
+
+def _route(ctx: Ctx, update: dict, chat_id: int, text: str) -> None:
+    cb = update.get("callback_query")
     if cb:
-        tg(ctx, "answerCallbackQuery", callback_query_id=cb["id"])
+        tg(ctx, "answerCallbackQuery", callback_query_id=cb.get("id"))
         kind, _, rest = (cb.get("data") or "").partition(":")
         rid, _, arg = rest.partition(":")
         prev = load_result(ctx, rid) if rid else None
-        if not prev:
+        if not prev or not isinstance(prev.get("req"), dict):
             tg(ctx, "sendMessage", chat_id=chat_id, text="Kết quả này đã cũ, bạn gõ lại lệnh nhé.")
             return
         req = Req.from_dict(prev["req"])
-        if kind == "tf":
+        if kind == "tf" and arg in INTERVALS:
             req.interval = arg
             if req.horizon:  # a horizon written for the old timeframe rarely fits the new one
                 req.horizon, req.steps = None, DEFAULT_STEPS
-        elif kind == "p":
+        elif kind == "p" and arg.isdigit() and 4 <= int(arg) <= MAX_PATHS:
             req.paths = int(arg)
-        elif kind == "st":
+        elif kind == "st" and arg.isdigit() and 1 <= int(arg) <= MAX_STEPS:
             req.horizon, req.steps = None, int(arg)
+        elif kind != "re":
+            tg(ctx, "sendMessage", chat_id=chat_id, text="Nút này không còn dùng được, bạn gõ lại lệnh nhé.")
+            return
         run(ctx, chat_id, req)
         return
 
-    m = update["message"]
+    m = update.get("message") or {}
     doc = m.get("document")
     if doc:
         if not (doc.get("file_name") or "").lower().endswith(".csv"):
             tg(ctx, "sendMessage", chat_id=chat_id, text="Mình chỉ đọc được file .csv (cột time, open, high, low, close, volume).")
             return
-        if doc.get("file_size", 0) > 5_000_000:
+        if (doc.get("file_size") or 0) > 5_000_000:
             tg(ctx, "sendMessage", chat_id=chat_id, text="File lớn quá (tối đa 5 MB).")
             return
         try:
@@ -280,9 +305,11 @@ def handle_update(ctx: Ctx, update: dict) -> None:
             tg(ctx, "sendMessage", chat_id=chat_id, text=f"⚠️ {e}\nGhi khung nến của file trong chú thích, ví dụ: H4 300")
             return
         req.kind = "csv"
-        info = tg(ctx, "getFile", file_id=doc["file_id"])
+        info = tg(ctx, "getFile", file_id=doc.get("file_id"))
         try:
-            csv_text = requests.get(f"{ctx.api}/file/bot{ctx.token}/{info['file_path']}", timeout=60).content.decode("utf-8-sig", "replace")
+            got = requests.get(f"{ctx.api}/file/bot{ctx.token}/{info['file_path']}", timeout=60)
+            got.raise_for_status()
+            csv_text = got.content.decode("utf-8-sig", "replace")
         except Exception:
             tg(ctx, "sendMessage", chat_id=chat_id, text="Không tải được file từ Telegram, bạn gửi lại nhé.")
             return
@@ -290,6 +317,7 @@ def handle_update(ctx: Ctx, update: dict) -> None:
         return
 
     if not text:
+        tg(ctx, "sendMessage", chat_id=chat_id, text="Mình chỉ đọc tin nhắn chữ và file .csv. Gõ /help để xem cách dùng.")
         return
     cmd = text.split()[0].split("@")[0].lower()
     if cmd in ("/start", "/help"):
