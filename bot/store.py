@@ -19,6 +19,21 @@ def result_path(data_dir: Path, rid: str, ext: str) -> Path:
     return Path(data_dir) / "results" / f"{rid}.{ext}"
 
 
+def read_state(data_dir: Path) -> dict:
+    """The bot's small persistent state ({"owner_id": ...}).
+
+    Only a MISSING file means "no owner yet". An unreadable or damaged one raises, so it can never hand the bot
+    to the next person who sends /start.
+    """
+    path = Path(data_dir) / "state.json"
+    if not path.exists():
+        return {}
+    state = json.loads(path.read_text())
+    if not isinstance(state, dict):
+        raise ValueError("state.json does not hold an object")
+    return state
+
+
 def read_json(path: Path, default=None):
     try:
         return json.loads(Path(path).read_text())

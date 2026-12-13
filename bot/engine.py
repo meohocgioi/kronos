@@ -57,24 +57,27 @@ def sample_paths(model: str, rows: list, ts: list, future_ts: list, n_paths: int
     `context - steps` candles at a small fraction of the cost.
     """
     torch.manual_seed(seed)
-    closes = fast.sample(predictor(model), rows, ts, future_ts, n_paths)
-    return np.round(closes, 10).tolist()
+    return fast.sample(predictor(model), rows, ts, future_ts, n_paths).tolist()
 
 
-def sample_paths_reference(model: str, rows: list, ts: list, future_ts: list, n_paths: int, seed: int = 0) -> list:
-    """The unmodified Kronos sampler (KronosPredictor.predict_batch), as the PC app calls it. Slow; kept for checking."""
-    pred = predictor(model)
+def _reference_batches(pred: KronosPredictor, rows: list, ts: list, future_ts: list, batches: list) -> list:
+    """Consecutive KronosPredictor.predict_batch calls of the given sizes, continuing the current random stream."""
     x = pd.DataFrame(rows, columns=["open", "high", "low", "close", "volume"], dtype="float64")
     x_ts = pd.Series(pd.to_datetime(ts, unit="s"))
     y_ts = pd.Series(pd.to_datetime(future_ts, unit="s"))
-    steps = len(future_ts)
-    torch.manual_seed(seed)
-    out, chunk = [], 128 if device() != "cpu" else 8
-    for i in range(0, n_paths, chunk):
-        k = min(chunk, n_paths - i)
-        res = pred.predict_batch([x] * k, [x_ts] * k, [y_ts] * k, pred_len=steps, T=1.0, top_p=0.9, sample_count=1, verbose=False)
+    out = []
+    for k in batches:
+        res = pred.predict_batch([x] * k, [x_ts] * k, [y_ts] * k, pred_len=len(future_ts), T=1.0, top_p=0.9, sample_count=1, verbose=False)
         out += [r["close"].to_numpy() for r in res]
-    return np.round(np.array(out, dtype="float64"), 10).tolist()
+    return np.array(out, dtype="float64").tolist()
+
+
+def sample_paths_reference(model: str, rows: list, ts: list, future_ts: list, n_paths: int, seed: int = 0) -> list:
+    """The unmodified Kronos sampler on the full history (sliding window), as the PC app calls it. Slow; kept for checking."""
+    chunk = 128 if device() != "cpu" else 8
+    torch.manual_seed(seed)
+    return _reference_batches(predictor(model), rows, ts, future_ts, [min(chunk, n_paths - i) for i in range(0, n_paths, chunk)])
+
 
 
 def _synthetic(n: int = LOOKBACK):

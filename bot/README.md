@@ -42,7 +42,8 @@ tests tell you whether the fast sampler still matches.
 4. Open the **Actions** tab, choose **Deploy Telegram bot**, and press **Run workflow**. The first deploy takes
    about 5 minutes.
 5. Open your bot in Telegram and send `/start`. The first account to do this becomes the owner; the bot ignores
-   everyone else.
+   everyone else. Do it straight away (or even before step 4: Telegram keeps the message until the bot is up).
+   To fix the owner in advance instead, add a repository secret `KRONOS_OWNER_ID` with your numeric Telegram id.
 
 After that, every push to `main` that touches `bot/` runs the tests and redeploys the bot automatically.
 
@@ -58,7 +59,9 @@ HOSE:HPG D1    NASDAQ:AAPL H1    FX:EURUSD H4    OANDA:XAUUSD D1
 ```
 
 Defaults when you leave something out: USDT pair, perpetual (add `spot` for spot), H4, the next 6 candles,
-500 paths, Kronos-small. Send a `.csv` file with a caption such as `H4 300` to forecast from your own data.
+500 paths, Kronos-small. Send a `.csv` file to forecast from your own data (for example a TradingView "Export
+chart data" file); the bot reads the candle size from the file, and an optional caption such as `300 base` sets
+paths and model.
 `/help` shows this in the chat. `/diag` reports which exchanges the server can reach, how fast it is, and whether
 the fast sampler still matches the reference.
 
@@ -72,9 +75,16 @@ If `/diag` shows the exchange you want is blocked, add a repository **variable**
 ## Testing locally
 
 ```
-python -m pytest bot/test_parse.py                                   # the message parser
+python -m pytest bot/test_parse.py bot/test_core.py                  # parser and message handling (no network)
 KRONOS_CODE_DIR=/path/to/Kronos python -m pytest bot/test_fast.py    # fast sampler vs reference (needs torch)
 ```
 
-`bot/core.py` takes its sampler and storage through `Ctx`, so the whole flow can also be run with a stand-in for
-Telegram.
+`bot/core.py` takes its sampler and storage through `Ctx`; `bot/test_core.py` runs the whole flow with stand-ins
+for Telegram and Kronos. The deploy workflow runs all of these, then `modal run -m bot.modal_app::check`, which
+repeats the sampler check on the real worker and tries the exchanges, before it deploys.
+
+## Who can use the bot
+
+Only the owner. Messages from anyone else are dropped by the web endpoint before any worker starts, so strangers
+cannot run forecasts or run up costs. Chart links are public to whoever has them: the id in the link is random
+and cannot be guessed, and the page shows only the chart.

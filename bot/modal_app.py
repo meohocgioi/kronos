@@ -75,6 +75,9 @@ def _warm(model: str) -> None:
     def load() -> None:
         from bot import engine
         engine.predictor(model)
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot  # noqa: F401  (the chart is drawn right after sampling; have it imported by then)
     threading.Thread(target=load, daemon=True).start()
 
 
@@ -83,13 +86,18 @@ def _describe() -> dict:
     return engine.describe()
 
 
+def _forced_owner():
+    owner = os.environ.get("OWNER_ID", "").strip()
+    return int(owner) if owner.isdigit() else None
+
+
 @app.function(image=worker_image, secrets=[secret], volumes={str(DATA): vol}, region=REGION, cpu=CORES, memory=3072,
               timeout=900, max_containers=3, scaledown_window=60)
 def process(update: dict, base_url: str) -> None:
     from bot import core
-    owner = os.environ.get("OWNER_ID", "").strip()
-    ctx = core.Ctx(token=os.environ["TELEGRAM_TOKEN"], data_dir=DATA, base_url=base_url.rstrip("/"), forecast=_forecast,
-                   info=_describe, warm=_warm, commit=vol.commit, reload=vol.reload, owner=int(owner) if owner.isdigit() else None)
+    ctx = core.Ctx(token=os.environ["TELEGRAM_TOKEN"].strip(), data_dir=DATA, base_url=base_url.rstrip("/"), forecast=_forecast,
+                   info=_describe, warm=_warm, commit=vol.commit, reload=vol.reload, owner=_forced_owner(),
+                   answer_callbacks=False)  # the web endpoint answers button presses in its webhook reply
     core.handle_update(ctx, update)
 
 
@@ -133,14 +141,28 @@ def check() -> None:
 @modal.asgi_app()
 def web():
     from fastapi import FastAPI, HTTPException, Request, Response
+    from fastapi.concurrency import run_in_threadpool
     from fastapi.responses import HTMLResponse, PlainTextResponse
 
-    from bot import market, page, store
+    from bot import store
     from bot.util import webhook_secret
 
     api = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    expected = webhook_secret(os.environ["TELEGRAM_TOKEN"])
+    expected = webhook_secret(os.environ["TELEGRAM_TOKEN"].strip())
     lock = threading.Lock()  # Volume.reload() must not run while another request has a file open
+    known = {"owner": _forced_owner()}
+
+    def owner():
+        """The owner's Telegram id, or None while nobody has claimed the bot. Cached once known."""
+        if known["owner"] is None:
+            with lock:
+                vol.reload()
+                known["owner"] = store.read_state(DATA).get("owner_id")  # a damaged file raises: Telegram retries later
+        return known["owner"]
+
+    def reply(chat_id, text: str) -> dict:
+        # Telegram runs a Bot API method found in the webhook's answer, so this costs no worker and no extra request.
+        return {"method": "sendMessage", "chat_id": chat_id, "text": text}
 
     def base(request: Request) -> str:
         return f"https://{request.headers.get('host', request.url.netloc)}"
@@ -162,6 +184,22 @@ def web():
         if request.headers.get("x-telegram-bot-api-secret-token") != expected:
             raise HTTPException(403)
         update = await request.json()
+        cb = update.get("callback_query") or {}
+        message = update.get("message") or {}
+        chat = (message or cb.get("message") or {}).get("chat") or {}
+        sender = ((cb or message).get("from") or {}).get("id")
+        if not sender or chat.get("type") != "private":
+            return {"ok": True}  # groups, channels and anything unexpected: ignored
+        # Only the owner's messages may start the worker; everyone else is answered (or ignored) right here for free.
+        text = message.get("text") or ""
+        who = await run_in_threadpool(owner)
+        if who is None:
+            if not text.startswith("/start"):
+                return reply(chat["id"], "Gõ /start để bắt đầu.")
+        elif sender != who:
+            if text.startswith("/start"):
+                return reply(chat["id"], f"Đây là bot riêng, không nhận lệnh từ tài khoản khác.\n(ID Telegram của bạn: {sender})")
+            return {"ok": True}
         # Telegram re-sends an update when it doesn't get an answer in time; take each update id only once.
         key = f"u{update.get('update_id')}"
         try:
@@ -178,6 +216,8 @@ def web():
             except Exception:
                 pass
             raise
+        if cb:  # stops the button's spinner at once instead of after the worker has started
+            return {"method": "answerCallbackQuery", "callback_query_id": cb.get("id")}
         return {"ok": True}
 
     @api.get("/c/{rid}.png")
@@ -186,6 +226,8 @@ def web():
 
     @api.get("/c/{rid}", response_class=HTMLResponse)
     def chart(rid: str, request: Request):
+        from bot import market, page  # imported on first use: Telegram's webhook calls shouldn't wait for pandas to load
+
         r = json.loads(read(rid, "json"))
         return page.build(r, base(request), market.seconds(r["interval"]))
 

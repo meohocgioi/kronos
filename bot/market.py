@@ -159,22 +159,27 @@ def fetch_yahoo(ticker: str, tf: str, n: int) -> tuple[pd.DataFrame, str]:
     return d, f"UTC{off[:3]}:{off[3:]}"
 
 
-def load_csv(path: str, n: int) -> pd.DataFrame:
+def load_csv(path, n: int) -> pd.DataFrame:
     """CSV with a time column (unix seconds/ms or ISO date) plus open, high, low, close[, volume].
-    A TradingView 'Export chart data' CSV works as-is."""
-    df = pd.read_csv(path)
-    df.columns = [c.strip().lower() for c in df.columns]
+    A TradingView 'Export chart data' CSV works as-is. Rows without a usable time or price are dropped."""
+    df = pd.read_csv(path, sep=None, engine="python")  # the separator (comma, semicolon, tab) is detected
+    df.columns = [str(c).strip().lower() for c in df.columns]
     tcol = next((c for c in ("timestamps", "time", "date", "datetime", "ts") if c in df.columns), None)
     if not tcol or not {"open", "high", "low", "close"} <= set(df.columns):
         raise DataError("File CSV cần có cột thời gian (time/date) và các cột open, high, low, close.")
     t = df[tcol]
     if pd.api.types.is_numeric_dtype(t):
-        df["timestamps"] = pd.to_datetime(t, unit="ms" if t.iloc[-1] > 1e11 else "s")
+        df["timestamps"] = pd.to_datetime(t, unit="ms" if t.abs().max() > 1e11 else "s", errors="coerce")
     else:
-        df["timestamps"] = pd.to_datetime(t, utc=True).dt.tz_localize(None)
+        df["timestamps"] = pd.to_datetime(t, utc=True, errors="coerce").dt.tz_localize(None)
     if "volume" not in df.columns:
         df["volume"] = 0.0
-    return df[["timestamps", "open", "high", "low", "close", "volume"]].sort_values("timestamps").tail(n).reset_index(drop=True)
+    cols = ["open", "high", "low", "close", "volume"]
+    df[cols] = df[cols].apply(pd.to_numeric, errors="coerce")
+    df["volume"] = df["volume"].fillna(0.0)
+    df = df.dropna(subset=["timestamps", "open", "high", "low", "close"])
+    df = df[["timestamps"] + cols].sort_values("timestamps").drop_duplicates("timestamps", keep="last")
+    return df.tail(n).reset_index(drop=True)
 
 
 # Order tried when the requested exchange can't serve the pair (blocked region, pair not listed).
@@ -238,8 +243,9 @@ def load_yahoo(tv_symbol: str, tf: str, n: int) -> Market:
 def future_index(ts: pd.Series, iv: int, always_open: bool, steps: int | None = None, hz: int | None = None) -> pd.DatetimeIndex:
     """Timestamps of the candles to forecast: either `steps` candles, or enough candles to cover `hz` seconds.
 
-    Markets with trading hours only get candles on weekday + time-of-day slots seen in the history; there a
-    horizon under a day counts trading time and a horizon of a day or more counts trading days.
+    Markets with trading hours only get candles at times the market has been seen trading, so nights, weekends
+    and lunch breaks are skipped. There a horizon under a day counts trading time and a horizon of a day or more
+    counts trading days.
     """
     last = ts.iloc[-1]
     step = pd.Timedelta(seconds=iv)
@@ -247,14 +253,22 @@ def future_index(ts: pd.Series, iv: int, always_open: bool, steps: int | None = 
         n = steps or max(1, round(hz / iv))
         return pd.date_range(last + step, periods=n, freq=f"{iv}s")
     recent = ts.iloc[-3000:]
-    days = set(recent.dt.weekday)
+    days = set(recent.dt.dayofweek)
+    per_day = 1
     if iv >= 86400:
         ok = lambda t: t.weekday() in days
-        per_day = 1
     else:
-        slots = set(zip(recent.dt.weekday, recent.dt.hour, recent.dt.minute))
-        ok = lambda t: (t.weekday(), t.hour, t.minute) in slots
         per_day = int(recent.dt.date.value_counts().median())
+        if recent.iloc[-1] - recent.iloc[0] >= pd.Timedelta(days=8):
+            # Every weekday has been seen: remember exactly which (weekday, time) slots trade (half days, week open/close...)
+            slots = set(zip(recent.dt.dayofweek, recent.dt.hour, recent.dt.minute))
+            ok = lambda t: (t.weekday(), t.hour, t.minute) in slots
+        else:
+            # Less than a full week of history (1-minute stock data, a short CSV): the times of day are known, the
+            # trading days are not. A weekend candle means a 24/7 market; otherwise assume Monday to Friday.
+            times = set(zip(recent.dt.hour, recent.dt.minute))
+            days = set(range(7)) if days & {5, 6} else days | {0, 1, 2, 3, 4}
+            ok = lambda t: t.weekday() in days and (t.hour, t.minute) in times
     if steps:
         n = steps
     elif hz < 86400:
@@ -268,4 +282,6 @@ def future_index(ts: pd.Series, iv: int, always_open: bool, steps: int | None = 
         t += step
         if ok(t):
             out.append(t)
+    if len(out) < n:
+        raise DataError("Mình không xác định được giờ giao dịch từ dữ liệu này nên chưa đặt được mốc thời gian cho các nến dự báo.")
     return pd.DatetimeIndex(out)

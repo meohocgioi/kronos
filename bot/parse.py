@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import unicodedata
 from dataclasses import asdict, dataclass
 
 from .market import FX_FEEDS, US_EXCHANGES, YAHOO_SUFFIX
@@ -44,6 +45,8 @@ class Req:
     horizon: str | None = None  # ...or this long, e.g. "3d"
     paths: int = DEFAULT_PATHS
     model: str = "small"
+    interval_given: bool = False  # the message named a timeframe (otherwise `interval` is the default)
+    paths_given: bool = False     # the message named a number of paths (otherwise the default may be lowered to fit)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -51,6 +54,11 @@ class Req:
     @staticmethod
     def from_dict(d: dict) -> "Req":
         return Req(**{k: v for k, v in d.items() if k in Req.__dataclass_fields__})
+
+
+def _short(text: str, n: int = 60) -> str:
+    """User text echoed back in an error, kept short so the reply always fits in one Telegram message."""
+    return text if len(text) <= n else text[:n] + "…"
 
 
 def _crypto_exchange(tok: str) -> str | None:
@@ -80,7 +88,8 @@ def _interval(tok: str) -> str | None:
 
 def parse(text: str) -> Req:
     req = Req()
-    s = text.strip()
+    # Some Vietnamese keyboards send letters as base + combining marks; compose them so "tới", "nến"... match.
+    s = unicodedata.normalize("NFC", text).strip()
     s = re.sub(r"^/(f|forecast|du_bao|dubao)(@\w+)?\b", "", s, flags=re.I).strip().lstrip("#").strip()
     if not s:
         raise ParseError("Bạn chưa ghi mã. Ví dụ: #LTC:Binance H4 500")
@@ -115,11 +124,11 @@ def parse(text: str) -> Req:
             elif b.upper() in OTHER_EXCHANGES and a:
                 other_ex, ticker = b.upper(), a
             else:
-                raise ParseError(f"Mình không nhận ra sàn trong “{tok}”. Ví dụ: LTC:Binance, HOSE:HPG, NASDAQ:AAPL, FX:EURUSD")
+                raise ParseError(f"Mình không nhận ra sàn trong “{_short(tok)}”. Ví dụ: LTC:Binance, HOSE:HPG, NASDAQ:AAPL, FX:EURUSD")
         elif _interval(tok):
             intervals.append(_interval(tok))
         elif tok.isdigit():
-            req.paths = int(tok)
+            req.paths, req.paths_given = int(tok), True
         elif low in MODELS:
             req.model = low
         elif low in ("spot", "perp", "perps", "perpetual", "futures", "future", "fut", "swap"):
@@ -133,18 +142,18 @@ def parse(text: str) -> Req:
         else:
             unknown.append(tok)
     if unknown:
-        raise ParseError(f"Mình không hiểu “{' '.join(unknown)}”. Ví dụ đúng: #LTC:Binance H4 500")
+        raise ParseError(f"Mình không hiểu “{_short(' '.join(unknown))}”. Ví dụ đúng: #LTC:Binance H4 500")
     if ticker is None and req.exchange and not other_ex:
         raise ParseError("Bạn chưa ghi mã. Ví dụ: #LTC:Binance H4 500")
     if ticker is None:
         raise ParseError("Bạn chưa ghi mã. Ví dụ: #LTC:Binance H4 500 hoặc HOSE:HPG D1")
 
     if intervals:
-        req.interval = intervals[0]
+        req.interval, req.interval_given = intervals[0], True
         if len(intervals) > 1 and not req.horizon and not req.steps:
             req.horizon = intervals[1]  # "LTC H4 1d" = 4h candles, forecast one day
     if req.interval not in INTERVALS:
-        raise ParseError(f"Khung nến “{req.interval}” chưa hỗ trợ. Dùng: " + ", ".join(INTERVALS))
+        raise ParseError(f"Khung nến “{_short(req.interval)}” chưa hỗ trợ. Dùng: " + ", ".join(INTERVALS))
 
     tk = ticker.upper().lstrip("#$")
     if other_ex or (not req.exchange and re.search(r"[.=^!]", tk) and not tk.endswith(".P")):
@@ -153,12 +162,12 @@ def parse(text: str) -> Req:
         if tk.endswith(".P"):
             tk, market_word = tk[:-2], market_word or "perp"
         if re.search(r"[/\-_]", tk):
-            req.base, req.quote = re.split(r"[/\-_]", tk, 1)
+            req.base, req.quote = re.split(r"[/\-_]", tk, maxsplit=1)
         else:
             q = next((q for q in SPLIT_QUOTES if tk.endswith(q) and len(tk) > len(q)), None)
             req.base, req.quote = (tk[: -len(q)], q) if q else (tk, "USDT")
         if not re.fullmatch(r"[A-Z0-9]{1,20}", req.base) or not re.fullmatch(r"[A-Z0-9]{2,8}", req.quote):
-            raise ParseError(f"Mã “{ticker}” không hợp lệ. Ví dụ: LTC, BTCUSDT, ETH/BTC")
+            raise ParseError(f"Mã “{_short(ticker)}” không hợp lệ. Ví dụ: LTC, BTCUSDT, ETH/BTC")
         if market_word:
             req.perp = market_word == "perp"
         else:  # USDT/USDC pairs default to the perpetual; spot-only venues and other quotes default to spot

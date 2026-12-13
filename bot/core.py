@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+import numpy as np
 import requests
 
 from . import market, render, store
@@ -39,7 +40,7 @@ HELP = """<b>Kronos Forecast</b> — gõ mã để xem dự báo.
 <b>Khung nến:</b> M1 M5 M15 M30 H1 H2 H4 H6 H12 D1 W1
 <b>Dự báo bao xa:</b> <code>tới 3 ngày</code>, <code>tới 12 giờ</code>, <code>30 nến</code>
 <b>Model:</b> <code>mini</code>, <code>small</code>, <code>base</code>
-<b>File CSV:</b> gửi file kèm chú thích, ví dụ <code>H4 300</code>
+<b>File CSV:</b> gửi file là bot tự nhận khung nến; chú thích tuỳ chọn, ví dụ <code>300 base</code>
 
 /help — xem lại hướng dẫn · /diag — kiểm tra máy chủ và kết nối tới các sàn"""
 
@@ -54,6 +55,7 @@ class Ctx:
     warm: Callable[[str], None] | None = None       # start loading a model in the background
     max_work: int = MAX_WORK                        # largest paths x candles one request may ask for
     owner: int | None = None                        # force this Telegram user id as the owner (else: first /start)
+    answer_callbacks: bool = True                   # False when the webhook endpoint already answered the button press
     commit: Callable[[], None] = lambda: None       # persist data_dir
     reload: Callable[[], None] = lambda: None       # refresh data_dir before reading
     api: str = "https://api.telegram.org"
@@ -61,6 +63,8 @@ class Ctx:
 
 
 def tg(ctx: Ctx, method: str, files: dict | None = None, **params) -> dict:
+    if isinstance(params.get("text"), str):
+        params["text"] = params["text"][:4000]  # Telegram refuses messages over 4096 characters
     data = {k: (json.dumps(v) if isinstance(v, (dict, list)) else v) for k, v in params.items() if v is not None}
     try:
         r = requests.post(f"{ctx.api}/bot{ctx.token}/{method}", data=data, files=files, timeout=60)
@@ -77,7 +81,7 @@ def tg(ctx: Ctx, method: str, files: dict | None = None, **params) -> dict:
 
 def load_state(ctx: Ctx) -> dict:
     ctx.reload()
-    return store.read_json(ctx.data_dir / "state.json", {}) or {}
+    return store.read_state(ctx.data_dir)  # raises if the file is damaged: better no answer than a new owner
 
 
 def save_state(ctx: Ctx, state: dict) -> None:
@@ -105,14 +109,24 @@ def describe(req: Req) -> str:
 
 
 def keyboard(rid: str, req: Req, url: str) -> dict:
+    """Buttons under a result. At most four short labels per row, so phones don't cut them off."""
     rows = [[{"text": "📈 Biểu đồ tương tác", "url": url}]]
     if req.kind != "csv":
-        tfs = [t for t in ("1h", "4h", "1d", "1w") if t != req.interval]
-        rows.append([{"text": "🔁 Chạy lại", "callback_data": f"re:{rid}"}] +
+        tfs = [t for t in ("1h", "4h", "1d", "1w") if t != req.interval][:3]
+        rows.append([{"text": "🔁 Lại", "callback_data": f"re:{rid}"}] +
                     [{"text": TF_LABEL[t], "callback_data": f"tf:{rid}:{t}"} for t in tfs])
-        rows.append([{"text": f"{n} paths", "callback_data": f"p:{rid}:{n}"} for n in (200, 500, 1000) if n != req.paths] +
-                    [{"text": f"{n} nến", "callback_data": f"st:{rid}:{n}"} for n in (6, 12, 30) if n != req.steps])
+        rows.append([{"text": f"{n} paths", "callback_data": f"p:{rid}:{n}"} for n in (200, 500, 1000) if n != req.paths][:2] +
+                    [{"text": f"{n} nến", "callback_data": f"st:{rid}:{n}"} for n in (6, 12, 30) if n != req.steps][:2])
     return {"inline_keyboard": rows}
+
+
+def infer_interval(ts) -> str | None:
+    """The candle size of a series, from the most common gap between rows (gaps for nights and weekends are rarer)."""
+    gaps = ts.diff().dt.total_seconds().dropna()
+    if gaps.empty:
+        return None
+    gap = float(gaps.mode().iloc[0])
+    return next((name for name in INTERVALS if market.seconds(name) == gap), None)
 
 
 def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
@@ -128,7 +142,6 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
     try:
         if ctx.warm:
             ctx.warm(req.model)  # the model loads while the candles are being fetched
-        iv = market.seconds(req.interval)
         if req.kind == "csv":
             try:
                 mk = market.Market(market.load_csv(io.StringIO(csv_text), LOOKBACK), "file CSV", "UTC", False, "CSV")
@@ -137,11 +150,24 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
             except Exception as e:  # not a table, wrong separator, unreadable dates...
                 raise market.DataError(f"Không đọc được file CSV ({type(e).__name__}). File cần các cột time, open, high, low, close.")
             if len(mk.df) < 64:
-                raise market.DataError(f"File chỉ có {len(mk.df)} nến; Kronos cần ít nhất 64.")
+                raise market.DataError(f"File chỉ có {len(mk.df)} nến dùng được; Kronos cần ít nhất 64.")
+            found = infer_interval(mk.df["timestamps"])  # the file itself says what its candles are
+            if found is None:
+                raise market.DataError("Mình không nhận ra khung nến của file: khoảng cách giữa các dòng không khớp khung nào "
+                                       "bot hỗ trợ (" + ", ".join(TF_LABEL[i] for i in INTERVALS) + ").")
+            if req.interval_given and req.interval != found:
+                raise market.DataError(f"File này là nến {TF_LABEL[found]} nhưng chú thích ghi {TF_LABEL[req.interval]}. "
+                                       f"Bạn gửi lại với chú thích đúng, hoặc bỏ khung nến khỏi chú thích để bot tự nhận.")
+            req.interval = found
         elif req.kind == "yahoo":
             mk = market.load_yahoo(req.symbol, req.interval, LOOKBACK)
         else:
             mk = market.load_crypto(req.base, req.quote, req.perp, req.exchange, req.interval, LOOKBACK)
+
+        iv = market.seconds(req.interval)
+        prices = mk.df[["open", "high", "low", "close", "volume"]].to_numpy(dtype="float64")
+        if not np.isfinite(prices).all():
+            raise market.DataError("Dữ liệu có ô trống hoặc không phải số. Kronos cần đủ open, high, low, close cho mọi nến.")
 
         hz = market.seconds(req.horizon) if req.horizon else None
         if hz is not None and hz < iv:
@@ -151,8 +177,11 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
         if steps > MAX_STEPS:
             raise ParseError(f"Như vậy là {steps} nến, vượt giới hạn {MAX_STEPS}. Hãy chọn khung nến lớn hơn hoặc dự báo ngắn hơn.")
         if steps * req.paths > ctx.max_work:
-            raise ParseError(f"{req.paths} paths × {steps} nến là quá nặng (giới hạn {ctx.max_work:,} path-nến). "
-                             f"Giảm còn khoảng {max(4, ctx.max_work // steps)} paths hoặc dự báo ít nến hơn.")
+            fits = max(4, ctx.max_work // steps)
+            if req.paths_given:
+                raise ParseError(f"{req.paths} paths × {steps} nến là quá nặng (giới hạn {ctx.max_work:,} path-nến). "
+                                 f"Giảm còn khoảng {fits} paths hoặc dự báo ít nến hơn.")
+            req.paths = fits  # nobody asked for the default number; use what fits this horizon
 
         say(f"🧠 {mk.label} · {mk.source} · {TF_LABEL.get(req.interval, req.interval)}\n"
             f"Đang chạy Kronos-{req.model}: {req.paths} paths × {steps} nến…")
@@ -216,6 +245,12 @@ def diag_lines(ctx: Ctx) -> list[str]:
             lines.append(f"✅ {name}: {len(df)} nến ({time.time() - t0:.1f}s)")
         except Exception as e:
             lines.append(f"❌ {name}: {type(e).__name__}")
+            if ex_id == "binance" and ":" not in sym:  # spot forecasts also work through Binance's market-data host
+                try:
+                    df = market.fetch(market._exchange("binance", data_host=True), sym, "4h", 70)
+                    lines[-1] = f"✅ {name}: {len(df)} nến, qua máy chủ dữ liệu công khai của Binance"
+                except Exception:
+                    pass
     try:
         t0 = time.time()
         mk = market.load_yahoo("NASDAQ:AAPL", "1d", 70)
@@ -268,7 +303,8 @@ def handle_update(ctx: Ctx, update: dict) -> None:
 def _route(ctx: Ctx, update: dict, chat_id: int, text: str) -> None:
     cb = update.get("callback_query")
     if cb:
-        tg(ctx, "answerCallbackQuery", callback_query_id=cb.get("id"))
+        if ctx.answer_callbacks:
+            tg(ctx, "answerCallbackQuery", callback_query_id=cb.get("id"))
         kind, _, rest = (cb.get("data") or "").partition(":")
         rid, _, arg = rest.partition(":")
         prev = load_result(ctx, rid) if rid else None
@@ -281,7 +317,7 @@ def _route(ctx: Ctx, update: dict, chat_id: int, text: str) -> None:
             if req.horizon:  # a horizon written for the old timeframe rarely fits the new one
                 req.horizon, req.steps = None, DEFAULT_STEPS
         elif kind == "p" and arg.isdigit() and 4 <= int(arg) <= MAX_PATHS:
-            req.paths = int(arg)
+            req.paths, req.paths_given = int(arg), True
         elif kind == "st" and arg.isdigit() and 1 <= int(arg) <= MAX_STEPS:
             req.horizon, req.steps = None, int(arg)
         elif kind != "re":
@@ -302,7 +338,7 @@ def _route(ctx: Ctx, update: dict, chat_id: int, text: str) -> None:
         try:
             req = parse("CSVFILE " + (m.get("caption") or ""))
         except ParseError as e:
-            tg(ctx, "sendMessage", chat_id=chat_id, text=f"⚠️ {e}\nGhi khung nến của file trong chú thích, ví dụ: H4 300")
+            tg(ctx, "sendMessage", chat_id=chat_id, text=f"⚠️ {e}\nChú thích của file chỉ cần số paths, ví dụ: 300 (bot tự nhận khung nến).")
             return
         req.kind = "csv"
         info = tg(ctx, "getFile", file_id=doc.get("file_id"))

@@ -36,3 +36,36 @@ def test_shapes_and_determinism():
     assert len(a) == 12 and all(len(p) == 5 for p in a)
     assert a == b and a != c
     assert all(v > 0 for p in a for v in p)
+
+
+def test_chunks_continue_the_random_stream_like_consecutive_reference_batches():
+    import numpy as np
+    import torch
+
+    from bot import fast
+    rows, ts, fut = engine._synthetic()
+    pred, steps = engine.predictor("small"), 4
+    hist = fast.history_length(len(rows), pred.max_context, steps)
+    rows, ts = rows[-hist:], ts[-hist:]
+    torch.manual_seed(3)
+    ref = np.array(engine._reference_batches(pred, rows, ts, fut(steps), [3, 3]))
+    torch.manual_seed(3)
+    got = fast.sample(pred, rows, ts, fut(steps), 6, chunk=3)
+    assert np.allclose(got, ref, rtol=1e-5)
+
+
+def test_memory_budget_only_changes_how_work_is_split(monkeypatch):
+    import numpy as np
+    import torch
+
+    from bot import fast
+    rows, ts, fut = engine._synthetic()
+    pred = engine.predictor("small")
+    torch.manual_seed(5)
+    whole = fast.sample(pred, rows, ts, fut(5), 6, chunk=6)
+    monkeypatch.setattr(fast, "CACHE_BUDGET", 5e3)  # forces the decoder to work on one path at a time
+    torch.manual_seed(5)
+    split = fast.sample(pred, rows, ts, fut(5), 6, chunk=6)
+    assert np.allclose(whole, split, rtol=1e-6)
+    monkeypatch.setattr(fast, "CACHE_BUDGET", 5e3)
+    assert fast.sample(pred, rows, ts, fut(5), 7).shape == (7, 5)  # automatic chunking with a tiny budget still returns every path

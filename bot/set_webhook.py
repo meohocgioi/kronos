@@ -20,9 +20,18 @@ def call(method: str, **payload) -> dict:
     return r["result"]
 
 
-me = call("getMe")
-call("setWebhook", url=f"{url}/tg", secret_token=webhook_secret(token), allowed_updates=["message", "callback_query"],
-     drop_pending_updates=True)
+call("getMe")  # fails here, with Telegram's own message, if the token is wrong
+# Pending updates are kept: on a first setup they are the owner's own /start, sent while the deploy was running.
+call("setWebhook", url=f"{url}/tg", secret_token=webhook_secret(token), allowed_updates=["message", "callback_query"])
 call("setMyCommands", commands=[{"command": "help", "description": "Cách dùng và ví dụ"},
-                                {"command": "diag", "description": "Kiểm tra kết nối tới các sàn"}])
-print(f"Webhook set for @{me['username']}; chart pages are served from {url}/c/<id>")
+                                {"command": "diag", "description": "Kiểm tra máy chủ và kết nối tới các sàn"}])
+
+# The endpoint must accept Telegram's secret and refuse everyone else; otherwise the bot would silently never answer.
+headers = {"X-Telegram-Bot-Api-Secret-Token": webhook_secret(token)}
+with_secret = requests.post(f"{url}/tg", json={}, headers=headers, timeout=120).status_code
+without = requests.post(f"{url}/tg", json={}, timeout=120).status_code
+if with_secret != 200 or without != 403:
+    sys.exit(f"Webhook check failed: with the secret the endpoint answered {with_secret} (expected 200), without it {without} "
+             f"(expected 403). Is TELEGRAM_TOKEN stored with stray spaces?")
+# The bot's @name is deliberately not printed: this log is public when the repository is.
+print("Webhook set and verified.")

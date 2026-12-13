@@ -23,6 +23,23 @@ def test_parse(text, expect):
     assert {k: got[k] for k in expect} == expect
 
 
+def test_timeframe_and_paths_named_or_defaulted():
+    assert parse("btc").interval_given is False and parse("btc h4").interval_given is True
+    assert parse("btc h4").paths_given is False and parse("btc h4 500").paths_given is True
+
+
+def test_decomposed_vietnamese_is_understood():
+    import unicodedata
+    for text in ("btc h4 tới 3 ngày", "eth h4 30 nến base", "sol bybit m15 300 tới 3 giờ"):
+        assert parse(unicodedata.normalize("NFD", text)).to_dict() == parse(text).to_dict()
+
+
+def test_errors_echo_only_a_short_piece_of_the_message():
+    with pytest.raises(ParseError) as e:
+        parse("btc " + "x" * 5000 + " " + "y" * 5000)
+    assert len(str(e.value)) < 300
+
+
 @pytest.mark.parametrize("text", ["", "h4 500", "btc foo bar", "XYZ:ABC h4", "ltc h7", "btc h4 5000", "btc 500 nến"])
 def test_rejects(text):
     with pytest.raises(ParseError):

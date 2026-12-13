@@ -19,9 +19,9 @@ jobs:
       MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       KRONOS_REGION: ${{ vars.KRONOS_REGION || 'ap' }}
-      # Optional repository variable: a Telegram user id that is always the bot's owner. Without it, the first
-      # account to send /start becomes the owner.
-      KRONOS_OWNER_ID: ${{ vars.KRONOS_OWNER_ID }}
+      # Optional repository secret (or variable): a Telegram user id that is always the bot's owner. Without it,
+      # the first account to send /start becomes the owner.
+      KRONOS_OWNER_ID: ${{ secrets.KRONOS_OWNER_ID || vars.KRONOS_OWNER_ID }}
     steps:
       - name: Check that the three secrets exist
         run: |
@@ -37,7 +37,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Test (message parser, and the fast sampler against the unmodified Kronos sampler)
+      - name: Test (parser, message handling, and the fast sampler against the unmodified Kronos sampler)
         env:
           MODAL_TOKEN_ID: ""
           MODAL_TOKEN_SECRET: ""
@@ -45,20 +45,21 @@ jobs:
         run: |
           v() { python -c "from bot import versions as v; x = v.$1; print(x if isinstance(x, str) else ' '.join(x))"; }
           pip install -q "$(v TORCH)" --index-url "$(v TORCH_INDEX)"
-          pip install -q $(v NUMERICS) pytest
+          pip install -q $(v NUMERICS) "matplotlib>=3.8,<4" "requests>=2.31,<3" pytest
           git clone -q "$(v KRONOS_REPO)" "$RUNNER_TEMP/Kronos"
           git -C "$RUNNER_TEMP/Kronos" checkout -q "$(v KRONOS_COMMIT)"
-          KRONOS_CODE_DIR="$RUNNER_TEMP/Kronos" python -m pytest -q bot/test_parse.py bot/test_fast.py
+          KRONOS_CODE_DIR="$RUNNER_TEMP/Kronos" python -m pytest -q bot/
       - name: Install Modal
         run: pip install -q "modal>=1.1,<2" "requests>=2.31,<3"
       - name: Store the bot token in Modal
         run: |
-          args=(TELEGRAM_TOKEN="$TELEGRAM_TOKEN")
-          if [ -n "$KRONOS_OWNER_ID" ]; then args+=(OWNER_ID="$KRONOS_OWNER_ID"); fi
+          token="$(printf %s "$TELEGRAM_TOKEN" | tr -d '[:space:]')"  # a pasted token may carry a stray space or newline
+          args=(TELEGRAM_TOKEN="$token")
+          if [ -n "$KRONOS_OWNER_ID" ]; then args+=(OWNER_ID="$(printf %s "$KRONOS_OWNER_ID" | tr -d '[:space:]')"); fi
           modal secret create kronos-bot "${args[@]}" --force
       - name: Check the worker on Modal (sampler vs reference, exchanges, one forecast)
         run: modal run -m bot.modal_app::check
       - name: Deploy
         run: modal deploy -m bot.modal_app
-      - name: Connect Telegram to the bot
+      - name: Connect Telegram to the bot and verify the endpoint
         run: python -m bot.set_webhook
