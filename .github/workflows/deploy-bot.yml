@@ -5,6 +5,11 @@ on:
     branches: [main]
     paths: ["bot/**", ".github/workflows/deploy-bot.yml"]
   workflow_dispatch:
+    inputs:
+      reset_owner:
+        description: "Forget the bot's owner (the next account to send /start becomes the owner)"
+        type: boolean
+        default: false
 
 concurrency:
   group: deploy-bot
@@ -19,9 +24,9 @@ jobs:
       MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
       TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
       KRONOS_REGION: ${{ vars.KRONOS_REGION || 'ap' }}
-      # Optional repository secret (or variable): a Telegram user id that is always the bot's owner. Without it,
-      # the first account to send /start becomes the owner.
-      KRONOS_OWNER_ID: ${{ secrets.KRONOS_OWNER_ID || vars.KRONOS_OWNER_ID }}
+      # Optional repository SECRET (not a variable: this log is public and prints variables): a Telegram user id
+      # that is always the bot's owner. Without it, the first account to send /start becomes the owner.
+      KRONOS_OWNER_ID: ${{ secrets.KRONOS_OWNER_ID }}
     steps:
       - name: Check that the three secrets exist
         run: |
@@ -29,6 +34,11 @@ jobs:
           [ -n "$MODAL_TOKEN_ID" ] || missing="$missing MODAL_TOKEN_ID"
           [ -n "$MODAL_TOKEN_SECRET" ] || missing="$missing MODAL_TOKEN_SECRET"
           [ -n "$TELEGRAM_TOKEN" ] || missing="$missing TELEGRAM_TOKEN"
+          owner="$(printf %s "$KRONOS_OWNER_ID" | tr -d '[:space:]')"
+          if [ -n "$owner" ] && ! [[ "$owner" =~ ^[0-9]+$ ]]; then
+            echo "::error::The secret KRONOS_OWNER_ID must hold only the digits of your Telegram id (the number /diag shows as the owner). Fix or delete it, then re-run."
+            exit 1
+          fi
           if [ -n "$missing" ]; then
             echo "::error::Missing repository secrets:$missing. Add them under Settings > Secrets and variables > Actions, then re-run this workflow."
             exit 1
@@ -45,12 +55,12 @@ jobs:
         run: |
           v() { python -c "from bot import versions as v; x = v.$1; print(x if isinstance(x, str) else ' '.join(x))"; }
           pip install -q "$(v TORCH)" --index-url "$(v TORCH_INDEX)"
-          pip install -q $(v NUMERICS) "matplotlib>=3.8,<4" "requests>=2.31,<3" pytest
+          # Everything the bot and its tests import, each named once (the web tests need fastapi and modal)
+          python -c "from bot import versions as v; print('\n'.join(sorted(set(v.NUMERICS + v.WORKER_EXTRAS + v.WEB + v.DEPLOY + v.TEST))))" > "$RUNNER_TEMP/requirements.txt"
+          pip install -q -r "$RUNNER_TEMP/requirements.txt"
           git clone -q "$(v KRONOS_REPO)" "$RUNNER_TEMP/Kronos"
           git -C "$RUNNER_TEMP/Kronos" checkout -q "$(v KRONOS_COMMIT)"
           KRONOS_CODE_DIR="$RUNNER_TEMP/Kronos" python -m pytest -q bot/
-      - name: Install Modal
-        run: pip install -q "modal>=1.1,<2" "requests>=2.31,<3"
       - name: Store the bot token in Modal
         run: |
           token="$(printf %s "$TELEGRAM_TOKEN" | tr -d '[:space:]')"  # a pasted token may carry a stray space or newline
@@ -65,3 +75,8 @@ jobs:
         run: python -m bot.set_webhook
       - name: Check that a stored result is served as a chart page
         run: modal run -m bot.modal_app::check_page
+      - name: Forget the bot's owner (only when asked for in "Run workflow")
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.reset_owner }}
+        run: modal run -m bot.modal_app::reset_owner
+      - name: Say whether the bot has an owner yet (not who)
+        run: modal run -m bot.modal_app::owner_status

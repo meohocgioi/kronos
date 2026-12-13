@@ -70,3 +70,22 @@ def test_memory_budget_only_changes_how_work_is_split(monkeypatch):
     assert np.allclose(whole, split, rtol=1e-6)
     monkeypatch.setattr(fast, "CACHE_BUDGET", 5e3)
     assert fast.sample(pred, rows, ts, fut(5), 7).shape == (7, 5)  # automatic chunking with a tiny budget still returns every path
+
+
+def test_a_tiny_priced_coin_is_forecast_like_the_same_market_in_ordinary_units():
+    """Without bot.core.unit_scale, Kronos's own normalisation flattens a 0.00000001-priced series into noise."""
+    import numpy as np
+
+    from bot import core
+    rows, ts, fut = engine._synthetic()
+    normal = np.array(engine.sample_paths("small", rows, ts, fut(6), 64, seed=11))[:, -1] / rows[-1][3] - 1
+    tiny = np.array(rows) * np.array([1e-10] * 4 + [1.0])                 # the same market, quoted per ten-billionth
+    kp, kv = core.unit_scale(tiny)
+    assert kp > 1 and kv == 1
+    scaled = (tiny * np.array([kp] * 4 + [kv])).tolist()
+    fixed = np.array(engine.sample_paths("small", scaled, ts, fut(6), 64, seed=11))[:, -1] / kp / tiny[-1, 3] - 1
+    raw = np.array(engine.sample_paths("small", tiny.tolist(), ts, fut(6), 64, seed=11))[:, -1] / tiny[-1, 3] - 1
+    spread = np.percentile(normal, 90) - np.percentile(normal, 10)
+    assert abs(np.median(fixed) - np.median(normal)) < 0.25 * spread      # the same forecast, in returns
+    assert 0.6 < (np.percentile(fixed, 90) - np.percentile(fixed, 10)) / spread < 1.6
+    assert np.abs(raw).max() > 10 * np.abs(normal).max()                   # what the fix prevents: returns of another order

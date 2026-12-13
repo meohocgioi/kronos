@@ -4,7 +4,7 @@ from __future__ import annotations
 import html
 import json
 
-from .render import DISCLAIMER, fmt, pct, title
+from .render import DISCLAIMER, floored_note, fmt, odd_note, pct, title, until, when
 
 TEMPLATE = r"""<!doctype html>
 <html lang="vi"><head>
@@ -14,15 +14,16 @@ TEMPLATE = r"""<!doctype html>
 <meta property="og:image" content="__IMG__"><meta name="twitter:card" content="summary_large_image">
 <style>
 :root{--bg:#f6f7f9;--panel:#fff;--fg:#16191f;--muted:#636b78;--line:#dde1e7;--up:#0e9f6e;--down:#d9434f;--accent:#2f6fdf;
---mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:light}
-@media (prefers-color-scheme:dark){:root{--bg:#0f1218;--panel:#161a22;--fg:#e6e9ef;--muted:#8a93a3;--line:#262c37;--up:#26c08b;--down:#f0616d;--accent:#6b9bff;color-scheme:dark}}
+--warn:#a86a00;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1218;--panel:#161a22;--fg:#e6e9ef;--muted:#8a93a3;--line:#262c37;--up:#26c08b;--down:#f0616d;--accent:#6b9bff;--warn:#e0a84a;color-scheme:dark}}
 *{box-sizing:border-box}[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;padding:16px}
 .wrap{max-width:1180px;margin:0 auto;display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
 h1{font:600 19px var(--mono);margin:0}.sub{color:var(--muted);font-size:13px}
 header{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:baseline}
 .pill{font-size:12px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;padding:3px 10px;border-radius:999px;border:1px solid currentColor;color:var(--muted)}
-.pill.up{color:var(--up)}.pill.down{color:var(--down)}
+.pill.up{color:var(--up)}.pill.down{color:var(--down)}.pill.warn{color:var(--warn)}
+.alert{border:1px solid var(--warn);border-left-width:4px;border-radius:8px;background:var(--panel);padding:9px 12px;font-size:13.5px}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:8px;overflow:hidden}
 .stat{background:var(--panel);padding:9px 12px;display:grid;gap:2px;min-width:0}
 .stat>span{font-size:11px;color:var(--muted);letter-spacing:.04em;text-transform:uppercase}
@@ -44,6 +45,7 @@ th{font:500 11.5px system-ui;color:var(--muted)}
 .err{padding:30px;text-align:center;color:var(--muted)}
 </style></head><body><div class="wrap">
 <header><h1>__TITLE__</h1><span class="sub">__SUB__</span><span class="pill __VCLS__">__VERDICT__</span></header>
+__ALERT__
 <section class="stats">__STATS__</section>
 <div class="box"><div id="ro"></div><div id="chart"><div class="err">Đang tải biểu đồ…</div></div></div>
 <div class="ctl">
@@ -53,8 +55,8 @@ th{font:500 11.5px system-ui;color:var(--muted)}
 <label><input type="checkbox" id="o-paths"> Các path mẫu</label>
 <button id="z-fc" type="button">Phóng vào dự báo</button><button id="z-all" type="button">Xem toàn bộ</button>
 </div>
-<div class="card"><h2>Dự báo theo từng nến (giờ __TZ__)</h2><div class="tbl"><table><thead><tr><th>Thời điểm</th><th>10%</th><th>Median</th><th>90%</th><th>±</th></tr></thead><tbody>__ROWS__</tbody></table></div></div>
-<div class="foot">Kronos vẽ nhiều đường giá có thể xảy ra cho các nến sắp tới. Đường đậm là median; dải 10–90% chứa 80% số đường. Median gần 0% trong một dải rộng nghĩa là model không thấy lợi thế. Model chỉ dùng giá và khối lượng. __DISC__<br>Tạo lúc __CREATED__ · __MODEL__ · __PATHS__ paths · __HIST__ nến lịch sử · nguồn dữ liệu: __SOURCE__</div>
+<div class="card"><h2>Dự báo theo từng nến (giờ __TZ__)</h2><div class="tbl"><table><thead><tr><th>Nến mở lúc</th><th>10%</th><th>Median</th><th>90%</th><th>±</th></tr></thead><tbody>__ROWS__</tbody></table></div></div>
+<div class="foot">Kronos vẽ nhiều đường giá có thể xảy ra cho các nến sắp tới. Đường đậm là median; dải 10–90% chứa 80% số đường. Median gần 0% trong một dải rộng nghĩa là model không thấy lợi thế. Model chỉ dùng giá và khối lượng, và hướng dự báo có thể đổi khi đổi khung nến hoặc số nến lịch sử. __DISC____FLOORED__<br>Tạo lúc __CREATED__ · __MODEL__ · __PATHS__ paths · __HIST__ nến lịch sử · nguồn dữ liệu: __SOURCE__</div>
 </div>
 <script src="https://unpkg.com/lightweight-charts@4.1.3/dist/lightweight-charts.standalone.production.js"></script>
 <script>
@@ -106,12 +108,11 @@ const R = __JSON__;
 
 
 def build(r: dict, base_url: str, interval_s: int) -> str:
-    from .render import when
     d, last, e = r["dec"], r["last"], -1
     cls = lambda v: "up" if v > last else "down" if v < last else ""
     stats = [
-        ("Giá cuối · " + when(r["last_t"], interval_s), fmt(last, d), f"giờ {r['tz']}"),
-        (f"Median sau {r['steps']} nến", f'<span class="{cls(r["p50"][e])}">{fmt(r["p50"][e], d)}</span>', pct(r["p50"][e], last)),
+        ("Giá đóng nến " + when(r["last_t"], interval_s), fmt(last, d), f"giờ {r['tz']}"),
+        (f"Median sau {r['steps']} nến · {until(r, interval_s)}", f'<span class="{cls(r["p50"][e])}">{fmt(r["p50"][e], d)}</span>', pct(r["p50"][e], last)),
         ("Dải 10–90%", f"{fmt(r['p10'][e], d)} – {fmt(r['p90'][e], d)}", f"{pct(r['p10'][e], last)} … {pct(r['p90'][e], last)}"),
         ("Dải 25–75%", f"{fmt(r['p25'][e], d)} – {fmt(r['p75'][e], d)}", f"{pct(r['p25'][e], last)} … {pct(r['p75'][e], last)}"),
         ("Paths kết thúc cao hơn", f"{r['up_pct']:.0f}%", f"trên {r['paths_n']} paths"),
@@ -129,9 +130,10 @@ def build(r: dict, base_url: str, interval_s: int) -> str:
     rep = {
         "__TITLE__": t, "__SUB__": html.escape(f"Dự báo {n} nến {r['tf']} · {r['model']} · {r['paths_n']} paths"),
         "__DESC__": html.escape(f"{r['verdict']}: median {pct(r['p50'][e], last)} sau {n} nến {r['tf']}, {r['up_pct']:.0f}% paths tăng. {DISCLAIMER}"),
-        "__IMG__": f"{base_url}/c/{r['id']}.png", "__VCLS__": "up" if r["leans"] > 0 else "down" if r["leans"] < 0 else "",
+        "__IMG__": f"{base_url}/c/{r['id']}.png", "__VCLS__": "warn" if r.get("odd") else "up" if r["leans"] > 0 else "down" if r["leans"] < 0 else "",
+        "__ALERT__": f'<div class="alert">{html.escape(odd_note(r))}</div>' if r.get("odd") else "",
         "__VERDICT__": html.escape(r["verdict"]), "__STATS__": stats_html, "__ROWS__": rows, "__TZ__": html.escape(r["tz"]),
-        "__DISC__": DISCLAIMER, "__CREATED__": r["created"], "__MODEL__": r["model"], "__PATHS__": str(r["paths_n"]),
+        "__DISC__": DISCLAIMER, "__FLOORED__": (" " + html.escape(floored_note(r))) if floored_note(r) else "", "__CREATED__": r["created"], "__MODEL__": r["model"], "__PATHS__": str(r["paths_n"]),
         "__SOURCE__": html.escape(r["source"]), "__HIST__": str(r.get("history", len(r["candles"]))), "__JSON__": json.dumps(data, separators=(",", ":")).replace("</", "<\\/"),
     }
     out = TEMPLATE

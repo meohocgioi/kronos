@@ -14,10 +14,20 @@ api = f"https://api.telegram.org/bot{token}"
 
 
 def call(method: str, **payload) -> dict:
-    r = requests.post(f"{api}/{method}", json=payload, timeout=30).json()
+    try:
+        r = requests.post(f"{api}/{method}", json=payload, timeout=30).json()
+    except Exception as e:  # only the kind of error: its text holds the request URL, and the URL holds the token
+        sys.exit(f"Telegram {method} could not be reached: {type(e).__name__}")
     if not r.get("ok"):
         sys.exit(f"Telegram {method} failed: {r.get('description')}")
     return r["result"]
+
+
+def status(headers: dict | None) -> int | str:
+    try:
+        return requests.post(f"{url}/tg", json={}, headers=headers, timeout=120).status_code
+    except Exception as e:
+        return type(e).__name__
 
 
 call("getMe")  # fails here, with Telegram's own message, if the token is wrong
@@ -28,8 +38,7 @@ call("setMyCommands", commands=[{"command": "help", "description": "Cách dùng 
 
 # The endpoint must accept Telegram's secret and refuse everyone else; otherwise the bot would silently never answer.
 headers = {"X-Telegram-Bot-Api-Secret-Token": webhook_secret(token)}
-with_secret = requests.post(f"{url}/tg", json={}, headers=headers, timeout=120).status_code
-without = requests.post(f"{url}/tg", json={}, timeout=120).status_code
+with_secret, without = status(headers), status(None)
 if with_secret != 200 or without != 403:
     sys.exit(f"Webhook check failed: with the secret the endpoint answered {with_secret} (expected 200), without it {without} "
              f"(expected 403). Is TELEGRAM_TOKEN stored with stray spaces?")

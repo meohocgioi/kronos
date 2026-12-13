@@ -5,7 +5,7 @@ Two pieces, both scale-to-zero (nothing runs, and nothing is billed, while the b
   process - handles one update end to end: fetches candles, samples the paths with Kronos, draws the chart, replies.
             Pinned to a region so exchanges that block US servers can be reached.
 
-There is no GPU. The prefix-cached sampler (bot/fast.py) produces the reference sampler's paths in about a second
+There is no GPU. The prefix-cached sampler (bot/fast.py) produces the reference sampler's paths in two to three seconds
 on two CPU cores, so the bot needs neither a GPU nor a payment method on the Modal account.
 
 Deploy:  modal deploy -m bot.modal_app      (done automatically by .github/workflows/deploy-bot.yml)
@@ -15,6 +15,7 @@ import json
 import os
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import modal
@@ -178,10 +179,48 @@ def check_page() -> None:
     print("A result stored by a worker is served by the web endpoint (page and image).")
 
 
-@app.function(image=web_image, secrets=[secret], volumes={str(DATA): vol}, scaledown_window=120, max_containers=2)
-@modal.concurrent(max_inputs=30)
-@modal.asgi_app()
-def web():
+@app.function(image=web_image, secrets=[secret], volumes={str(DATA): vol}, timeout=120)
+def owner_admin(reset: bool = False) -> str:
+    """Whether the bot has an owner; with reset=True, forget the stored owner so the next /start claims the bot.
+
+    Returns a word, never the owner's id: the deploy log that prints it is public.
+    """
+    from bot import store
+
+    vol.reload()
+    path = DATA / "state.json"
+    if reset and path.exists():
+        try:
+            state = store.read_state(DATA)
+            state.pop("owner_id", None)
+            store.write_json(path, state)
+        except Exception:  # a damaged file: nothing in it to keep
+            path.unlink()
+        vol.commit()
+    if _forced_owner():
+        return "fixed"
+    return "claimed" if store.read_state(DATA).get("owner_id") else "unclaimed"
+
+
+OWNER_WORDS = {"fixed": "The owner is fixed by KRONOS_OWNER_ID.",
+               "claimed": "The bot has an owner (the first account that sent /start).",
+               "unclaimed": "Nobody owns the bot yet: the first account to send it /start becomes the owner."}
+
+
+@app.local_entrypoint()
+def owner_status() -> None:
+    """`modal run -m bot.modal_app::owner_status`: say whether anybody has claimed the bot (not who)."""
+    print(OWNER_WORDS[owner_admin.remote()])
+
+
+@app.local_entrypoint()
+def reset_owner() -> None:
+    """`modal run -m bot.modal_app::reset_owner`: forget the stored owner. A fixed KRONOS_OWNER_ID still applies."""
+    print("Stored owner removed. " + OWNER_WORDS[owner_admin.remote(reset=True)])
+
+
+def web_app():
+    """The web endpoint as a FastAPI app. A plain function, apart from Modal's wrapper below, so that tests can build it."""
     from fastapi import FastAPI, HTTPException, Request, Response
     from fastapi.concurrency import run_in_threadpool
     from fastapi.responses import HTMLResponse, PlainTextResponse
@@ -192,14 +231,24 @@ def web():
     api = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     expected = webhook_secret(os.environ["TELEGRAM_TOKEN"].strip())
     lock = threading.Lock()  # Volume.reload() must not run while another request has a file open
-    known = {"owner": _forced_owner()}
+    known = {"owner": _forced_owner(), "read": 0.0}
 
     def owner():
-        """The owner's Telegram id, or None while nobody has claimed the bot. Cached once known."""
-        if known["owner"] is None:
+        """The owner's Telegram id, or None while nobody has claimed the bot.
+
+        A stored owner is trusted for 30 seconds, then read again: it can be reset while this container is running.
+        """
+        stale = _forced_owner() is None and time.monotonic() - known["read"] > 30
+        if known["owner"] is None or stale:
             with lock:
-                vol.reload()
-                known["owner"] = store.read_state(DATA).get("owner_id")  # a damaged file raises: Telegram retries later
+                try:
+                    vol.reload()
+                    known["owner"] = store.read_state(DATA).get("owner_id")
+                except Exception:
+                    if known["owner"] is None:
+                        raise  # nothing is known and the file cannot be read: Telegram retries later
+                    traceback.print_exc()  # keep the owner already known rather than refuse them
+                known["read"] = time.monotonic()
         return known["owner"]
 
     def reply(chat_id, text: str) -> dict:
@@ -261,7 +310,8 @@ def web():
             raise
         if cb:  # stops the button's spinner at once instead of after the worker has started
             return {"method": "answerCallbackQuery", "callback_query_id": cb.get("id")}
-        return {"ok": True}
+        # "typing…" appears in the chat straight away, before the worker has started and can say anything itself
+        return {"method": "sendChatAction", "chat_id": chat["id"], "action": "typing"}
 
     @api.get("/c/{rid}.png")
     def image(rid: str):
@@ -279,3 +329,10 @@ def web():
         return "Kronos Forecast bot is running."
 
     return api
+
+
+@app.function(image=web_image, secrets=[secret], volumes={str(DATA): vol}, scaledown_window=120, max_containers=2)
+@modal.concurrent(max_inputs=30)
+@modal.asgi_app()
+def web():
+    return web_app()

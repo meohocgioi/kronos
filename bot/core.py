@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import secrets
 import time
@@ -42,6 +43,9 @@ HELP = """<b>Kronos Forecast</b> — gõ mã để xem dự báo.
 <b>Model:</b> <code>mini</code>, <code>small</code>, <code>base</code>
 <b>File CSV:</b> gửi file là bot tự nhận khung nến; chú thích tuỳ chọn, ví dụ <code>300 base</code>
 
+<b>Lưu ý:</b> Kronos chỉ nhìn giá và khối lượng của khoảng 500 nến gần nhất. Thử lại 960 dự báo trên dữ liệu quá khứ của 8 mã, hướng dự báo chỉ đúng khoảng một nửa số lần (ngang tung đồng xu), và giá thật nằm trong dải 10–90% khoảng 6/10 lần chứ không phải 8/10. Vì vậy hãy xem đây là tham khảo, đừng coi hướng là tín hiệu mua bán.
+Hướng dự báo có thể đổi khi đổi khung nến, và với mã vừa tăng hoặc giảm mạnh (hay gặp ở D1, W1) model hay đoán giá bật ngược về mức trung bình. Khi mức đó vượt quá biến động thường thấy của mã, bot ghi <b>Dự báo bất thường</b> thay cho hướng.
+
 /help — xem lại hướng dẫn · /diag — kiểm tra máy chủ và kết nối tới các sàn"""
 
 
@@ -62,15 +66,20 @@ class Ctx:
     sent: list = field(default_factory=list)        # filled in tests
 
 
-def tg(ctx: Ctx, method: str, files: dict | None = None, **params) -> dict:
+def scrub(ctx: Ctx, text: str) -> str:
+    """Error text that is safe to log or show: a failed request's message contains its URL, and the URL the bot token."""
+    return text.replace(ctx.token, "<token>") if ctx.token else text
+
+
+def tg(ctx: Ctx, method: str, files: dict | None = None, timeout: float = 60, **params) -> dict:
     if isinstance(params.get("text"), str):
         params["text"] = params["text"][:4000]  # Telegram refuses messages over 4096 characters
     data = {k: (json.dumps(v) if isinstance(v, (dict, list)) else v) for k, v in params.items() if v is not None}
     try:
-        r = requests.post(f"{ctx.api}/bot{ctx.token}/{method}", data=data, files=files, timeout=60)
+        r = requests.post(f"{ctx.api}/bot{ctx.token}/{method}", data=data, files=files, timeout=timeout)
         out = r.json()
     except Exception as e:
-        print(f"[tg] {method} failed: {type(e).__name__}: {e}", flush=True)
+        print(f"[tg] {method} failed: {type(e).__name__}: {scrub(ctx, str(e))[:300]}", flush=True)
         return {}
     if not out.get("ok"):
         print(f"[tg] {method} -> {out.get('description')}", flush=True)
@@ -80,8 +89,24 @@ def tg(ctx: Ctx, method: str, files: dict | None = None, **params) -> dict:
 # ---------------------------------------------------------------- state
 
 def load_state(ctx: Ctx) -> dict:
-    ctx.reload()
-    return store.read_state(ctx.data_dir)  # raises if the file is damaged: better no answer than a new owner
+    for attempt in range(3):  # a refresh of the storage can fail for a moment
+        try:
+            ctx.reload()
+            break
+        except Exception:
+            if attempt == 2:
+                raise
+            time.sleep(1 + attempt)
+    return store.read_state(ctx.data_dir)  # raises if the file is damaged: never a new owner because of a bad file
+
+
+def note_error(ctx: Ctx, what: str, e: BaseException) -> None:
+    """Keep the error where /diag can show it later; the server's own log is only kept for a day."""
+    try:
+        store.add_error(ctx.data_dir, what, f"{type(e).__name__}: {scrub(ctx, str(e))[:300]}")
+        ctx.commit()
+    except Exception:
+        traceback.print_exc()
 
 
 def save_state(ctx: Ctx, state: dict) -> None:
@@ -120,6 +145,27 @@ def keyboard(rid: str, req: Req, url: str) -> dict:
     return {"inline_keyboard": rows}
 
 
+SMALL_STD, SAFE_STD = 1e-3, 1e-2
+
+
+def unit_scale(rows: np.ndarray) -> tuple[float, float]:
+    """Powers of ten to quote prices and volume in before they go to Kronos: (price factor, volume factor).
+
+    Kronos normalises every column as (x - mean) / (std + 1e-5). For a coin priced around 0.00001 that 1e-5 is
+    larger than the standard deviation itself, so the model is shown an almost flat line and what it forecasts is
+    noise. Quoting the same market per thousand or per million coins (what exchanges do with 1000PEPE) changes
+    nothing real and gives the model a series it can read. Ordinary prices are left exactly as they are.
+    """
+    def up(std: float) -> float:
+        return 10.0 ** math.ceil(math.log10(SAFE_STD / std)) if 0 < std < SMALL_STD else 1.0
+
+    o, h, l, c, v = (rows[:, i] for i in range(5))
+    stds = [s for s in (float(np.std(x)) for x in (o, h, l, c)) if s > 0]
+    kp = up(min(stds)) if stds else 1.0
+    amount = v * (o + h + l + c) / 4 * kp  # the sixth column Kronos builds for itself
+    return kp, max(up(float(np.std(v))), up(float(np.std(amount))))
+
+
 def infer_interval(ts) -> str | None:
     """The candle size of a series, from the most common gap between rows (gaps for nights and weekends are rarer)."""
     gaps = ts.diff().dt.total_seconds().dropna()
@@ -144,14 +190,14 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
             ctx.warm(req.model)  # the model loads while the candles are being fetched
         if req.kind == "csv":
             try:
-                mk = market.Market(market.load_csv(io.StringIO(csv_text), LOOKBACK), "file CSV", "UTC", False, "CSV")
+                full = market.load_csv(io.StringIO(csv_text), market.SEEN)
             except market.DataError:
                 raise
             except Exception as e:  # not a table, wrong separator, unreadable dates...
                 raise market.DataError(f"Không đọc được file CSV ({type(e).__name__}). File cần các cột time, open, high, low, close.")
-            if len(mk.df) < 64:
-                raise market.DataError(f"File chỉ có {len(mk.df)} nến dùng được; Kronos cần ít nhất 64.")
-            found = infer_interval(mk.df["timestamps"])  # the file itself says what its candles are
+            if len(full) < 64:
+                raise market.DataError(f"File chỉ có {len(full)} nến dùng được; Kronos cần ít nhất 64.")
+            found = infer_interval(full["timestamps"].tail(LOOKBACK))  # the file itself says what its candles are
             if found is None:
                 raise market.DataError("Mình không nhận ra khung nến của file: khoảng cách giữa các dòng không khớp khung nào "
                                        "bot hỗ trợ (" + ", ".join(TF_LABEL[i] for i in INTERVALS) + ").")
@@ -159,20 +205,31 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
                 raise market.DataError(f"File này là nến {TF_LABEL[found]} nhưng chú thích ghi {TF_LABEL[req.interval]}. "
                                        f"Bạn gửi lại với chú thích đúng, hoặc bỏ khung nến khỏi chú thích để bot tự nhận.")
             req.interval = found
+            full = market.drop_forming(full, market.seconds(found))
+            if len(full) < 64:
+                raise market.DataError(f"File chỉ có {len(full)} nến đã đóng; Kronos cần ít nhất 64.")
+            mk = market.Market(full.tail(LOOKBACK).reset_index(drop=True), "file CSV", "UTC", False, "CSV", seen=full["timestamps"])
         elif req.kind == "yahoo":
             mk = market.load_yahoo(req.symbol, req.interval, LOOKBACK)
         else:
-            mk = market.load_crypto(req.base, req.quote, req.perp, req.exchange, req.interval, LOOKBACK)
+            mk = market.load_crypto(req.base, req.quote, req.perp, req.exchange, req.interval, LOOKBACK, alts=req.alts)
+            if mk.reading:  # found under another reading of the ticker: the buttons under the result go straight there
+                req.base, req.quote, req.perp = req.alts[mk.reading - 1]
+            req.alts = None
 
         iv = market.seconds(req.interval)
         prices = mk.df[["open", "high", "low", "close", "volume"]].to_numpy(dtype="float64")
         if not np.isfinite(prices).all():
             raise market.DataError("Dữ liệu có ô trống hoặc không phải số. Kronos cần đủ open, high, low, close cho mọi nến.")
+        if (prices[:, :4] <= 0).any():
+            raise market.DataError("Dữ liệu có giá bằng 0 hoặc âm nên không dự báo được.")
+        if np.ptp(prices[:, 3]) == 0:
+            raise market.DataError(f"Giá đóng cửa không đổi suốt {len(prices)} nến gần nhất nên không có gì để dự báo.")
 
         hz = market.seconds(req.horizon) if req.horizon else None
         if hz is not None and hz < iv:
             raise ParseError(f"Khoảng dự báo ({req.horizon}) ngắn hơn một nến {TF_LABEL.get(req.interval, req.interval)}.")
-        future = market.future_index(mk.df["timestamps"], iv, mk.always_open, steps=req.steps, hz=hz)
+        future = market.future_index(mk.df["timestamps"], iv, mk.always_open, steps=req.steps, hz=hz, seen=mk.seen)
         steps = len(future)
         if steps > MAX_STEPS:
             raise ParseError(f"Như vậy là {steps} nến, vượt giới hạn {MAX_STEPS}. Hãy chọn khung nến lớn hơn hoặc dự báo ngắn hơn.")
@@ -186,33 +243,56 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
         say(f"🧠 {mk.label} · {mk.source} · {TF_LABEL.get(req.interval, req.interval)}\n"
             f"Đang chạy Kronos-{req.model}: {req.paths} paths × {steps} nến…")
         df = mk.df
+        kp, kv = unit_scale(prices)  # 1, 1 except for prices or volumes too small for Kronos's normalisation
+        rows = prices if kp == kv == 1 else prices * np.array([kp, kp, kp, kp, kv])
         t0 = time.time()
-        out = ctx.forecast(req.model, df[["open", "high", "low", "close", "volume"]].values.tolist(),
-                           [render.epoch(t) for t in df["timestamps"]], [render.epoch(t) for t in future], req.paths)
+        out = ctx.forecast(req.model, rows.tolist(), [render.epoch(t) for t in df["timestamps"]],
+                           [render.epoch(t) for t in future], req.paths)
         took = time.time() - t0
+        paths = np.asarray(out["paths"], dtype="float64") / kp
+        if paths.ndim != 2 or paths.shape[1] != steps or not np.isfinite(paths).all():
+            raise RuntimeError("Kronos trả về kết quả không hợp lệ")
 
         rid = secrets.token_urlsafe(9)
-        r = render.summarize(rid, req.to_dict(), mk, future, out["paths"], out.get("seconds", took), out.get("device", ""))
+        r = render.summarize(rid, req.to_dict(), mk, future, paths, out.get("seconds", took), out.get("device", ""))
+        if r["floored_pct"] > 50:
+            raise market.DataError("Kronos cho giá âm ở hơn nửa số đường giá: mã này đã rơi quá sâu trong các nến gần đây, "
+                                   "ngoài thang đo mà model dùng được. Bạn thử khung nến nhỏ hơn nhé.")
         r["history"] = out.get("history", len(df))
         img = render.png(r, iv)
-        store.write_json(store.result_path(ctx.data_dir, rid, "json"), r)
-        store.write_bytes(store.result_path(ctx.data_dir, rid, "png"), img)
-        ctx.commit()
-
         url = f"{ctx.base_url}/c/{rid}"
+        unsaved = None
+        try:
+            store.write_json(store.result_path(ctx.data_dir, rid, "json"), r)
+            store.write_bytes(store.result_path(ctx.data_dir, rid, "png"), img)
+            ctx.commit()
+        except Exception as e:  # the forecast is done; without storage it only loses its link and buttons
+            traceback.print_exc()
+            unsaved, url = e, None
+
+        text = render.caption(r, url, iv) + ("" if url else "\n(Không lưu được kết quả nên lần này không có link và nút bấm.)")
         sent = tg(ctx, "sendPhoto", files={"photo": ("kronos.png", img, "image/png")}, chat_id=chat_id,
-                  caption=render.caption(r, url, iv), parse_mode="HTML", reply_markup=keyboard(rid, req, url))
+                  caption=text, parse_mode="HTML", reply_markup=keyboard(rid, req, url) if url else None)
         ctx.sent.append(r)
         print(f"[run] {describe(req)} -> {rid}: sampling {r['seconds']}s on {r['device']}", flush=True)
         if sent and mid:
             tg(ctx, "deleteMessage", chat_id=chat_id, message_id=mid)
         elif not sent:
-            say(f"Đã có kết quả nhưng không gửi được ảnh. Xem tại: {url}")
+            say(f"Đã có kết quả nhưng không gửi được ảnh. Xem tại: {url}" if url else
+                "Đã có kết quả nhưng không gửi được ảnh, bạn thử lại nhé.")
+        if unsaved:  # after the reply: writing the note commits the storage, which can take long while storage is failing
+            note_error(ctx, "lưu kết quả " + describe(req), unsaved)
     except (ParseError, market.DataError) as e:
         say(f"⚠️ {e}")
     except Exception as e:
         traceback.print_exc()
-        say(f"❌ Có lỗi khi chạy dự báo: {type(e).__name__}: {str(e)[:300]}\nBạn thử lại sau ít phút nhé.")
+        say(f"❌ Có lỗi khi chạy dự báo: {type(e).__name__}: {scrub(ctx, str(e))[:300]}\nBạn thử lại sau ít phút nhé.")
+        note_error(ctx, describe(req), e)
+    except BaseException:  # the server is taking this worker away (preemption, time limit): don't leave "Đang chạy…" behind
+        if mid:
+            tg(ctx, "editMessageText", timeout=8, chat_id=chat_id, message_id=mid,
+               text="⚠️ Máy chủ ngắt giữa chừng. Nếu vài phút nữa chưa có kết quả, bạn gửi lại lệnh nhé.")
+        raise
 
 
 # ---------------------------------------------------------------- diagnostics
@@ -260,9 +340,17 @@ def diag_lines(ctx: Ctx) -> list[str]:
     return lines
 
 
-def diag(ctx: Ctx, chat_id: int) -> None:
+def diag(ctx: Ctx, chat_id: int, owner: int | None = None) -> None:
     tg(ctx, "sendMessage", chat_id=chat_id, text="Đang kiểm tra, chờ khoảng nửa phút…")
-    tg(ctx, "sendMessage", chat_id=chat_id, text="\n".join(diag_lines(ctx)))
+    lines = diag_lines(ctx)
+    # Only in the owner's own chat, never in diag_lines: the deploy log that prints those is public.
+    if owner:
+        lines.append(f"Chủ bot: ID Telegram {owner} ("
+                     + ("cố định bằng KRONOS_OWNER_ID)" if ctx.owner else "người đầu tiên gõ /start; muốn cố định thì đặt secret KRONOS_OWNER_ID)"))
+    errors = store.read_errors(ctx.data_dir)[-5:]
+    lines.append("Lỗi gần đây: " + ("không có" if not errors else ""))
+    lines += [f"• {e.get('at', '?')} · {e.get('what', '')} → {e.get('error', '')}"[:300] for e in errors]
+    tg(ctx, "sendMessage", chat_id=chat_id, text="\n".join(lines))
 
 
 # ---------------------------------------------------------------- updates
@@ -276,12 +364,28 @@ def handle_update(ctx: Ctx, update: dict) -> None:
     if not chat_id or not user.get("id") or chat.get("type") != "private":
         return  # only one-to-one chats; groups and channels are ignored
 
-    state = load_state(ctx)
+    try:
+        state = load_state(ctx)
+    except Exception:
+        # Nothing is decided about ownership here. In production only the owner's messages (or a first /start) get
+        # this far, so the sender may be told; the error is raised again so the failed call shows up on the server.
+        tg(ctx, "sendMessage", chat_id=chat_id, text="⚠️ Bot chưa đọc được bộ nhớ lưu trữ. Bạn gửi lại lệnh sau ít phút nhé.")
+        raise
     owner = ctx.owner or state.get("owner_id")
     text = ((update.get("message") or {}).get("text") or "").strip()
     if not owner:
         if text.startswith("/start"):
-            save_state(ctx, {**state, "owner_id": user["id"]})
+            try:
+                save_state(ctx, {**state, "owner_id": user["id"]})
+            except Exception:
+                # Not stored for good: put the file back as it was, or this worker alone would believe in the new owner
+                path = ctx.data_dir / "state.json"
+                try:
+                    store.write_json(path, state) if state else path.unlink(missing_ok=True)
+                except Exception:  # the error raised below stays the first one, and the sender is still told
+                    traceback.print_exc()
+                tg(ctx, "sendMessage", chat_id=chat_id, text="⚠️ Chưa lưu được chủ bot do lỗi lưu trữ. Bạn gõ /start lại sau ít phút nhé.")
+                raise
             tg(ctx, "sendMessage", chat_id=chat_id, parse_mode="HTML",
                text="✅ Bot đã khóa theo tài khoản của bạn. Từ giờ chỉ bạn ra lệnh được.\n\n" + HELP)
         else:
@@ -294,13 +398,15 @@ def handle_update(ctx: Ctx, update: dict) -> None:
         return
 
     try:
-        _route(ctx, update, chat_id, text)
+        _route(ctx, update, chat_id, text, owner)
     except Exception as e:  # never leave the owner without an answer
         traceback.print_exc()
-        tg(ctx, "sendMessage", chat_id=chat_id, text=f"❌ Có lỗi ngoài dự kiến: {type(e).__name__}: {str(e)[:300]}\nBạn thử lại nhé.")
+        tg(ctx, "sendMessage", chat_id=chat_id,
+           text=f"❌ Có lỗi ngoài dự kiến: {type(e).__name__}: {scrub(ctx, str(e))[:300]}\nBạn thử lại nhé.")
+        note_error(ctx, text[:60] or "tin nhắn không phải chữ", e)
 
 
-def _route(ctx: Ctx, update: dict, chat_id: int, text: str) -> None:
+def _route(ctx: Ctx, update: dict, chat_id: int, text: str, owner: int | None = None) -> None:
     cb = update.get("callback_query")
     if cb:
         if ctx.answer_callbacks:
@@ -359,7 +465,7 @@ def _route(ctx: Ctx, update: dict, chat_id: int, text: str) -> None:
     if cmd in ("/start", "/help"):
         tg(ctx, "sendMessage", chat_id=chat_id, text=HELP, parse_mode="HTML")
     elif cmd == "/diag":
-        diag(ctx, chat_id)
+        diag(ctx, chat_id, owner)
     elif cmd.startswith("/") and cmd not in ("/f", "/forecast"):
         tg(ctx, "sendMessage", chat_id=chat_id, text="Mình không có lệnh đó. Gõ /help để xem cách dùng.")
     else:

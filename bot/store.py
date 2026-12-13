@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,40}")
@@ -39,6 +40,17 @@ def read_json(path: Path, default=None):
         return json.loads(Path(path).read_text())
     except Exception:
         return default
+
+
+def read_errors(data_dir: Path) -> list:
+    """The most recent unexpected errors, oldest first: [{"at": ..., "what": ..., "error": ...}]."""
+    errors = read_json(Path(data_dir) / "errors.json", [])
+    return errors if isinstance(errors, list) else []
+
+
+def add_error(data_dir: Path, what: str, error: str, keep: int = 30) -> None:
+    at = time.strftime("%d/%m %H:%M UTC", time.gmtime())
+    write_json(Path(data_dir) / "errors.json", (read_errors(data_dir) + [{"at": at, "what": what, "error": error}])[-keep:])
 
 
 def write_bytes(path: Path, data: bytes) -> None:

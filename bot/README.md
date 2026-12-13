@@ -21,37 +21,110 @@ in turn and says which one it used. Stocks, forex, indices and futures come from
 The Kronos reference sampler pushes the whole history through the model again for every path at every step, which
 is why the PC app wants a GPU. But every path shares the same history, and the model is causal, so `bot/fast.py`
 computes the history once and reuses it: each new candle then costs one position of work instead of the whole
-window. 500 paths × 6 candles take about a second on two CPU cores, against minutes for the reference sampler.
+window. 500 paths × 6 candles take two to three seconds on two CPU cores, against minutes for the reference sampler.
 
 The reuse is exact as long as the model's window never slides, that is, as long as history + forecast fit in its
-context (512 candles for Kronos-small and Kronos-base, 2048 for Kronos-mini). So the bot normalises and tokenises
-all the candles exactly as the reference does, and then lets the model work on the most recent `512 - steps` of
-them (506 for the default 6-candle forecast). That is the window the reference itself ends up with at its last
-step; at earlier steps the reference still sees up to `steps` older candles that the bot has already dropped. It
-is the one place where the bot and the PC app differ, and it only concerns the oldest few of 512 candles.
+context (512 candles for Kronos-small and Kronos-base, 2048 for Kronos-mini). So with Kronos-small and
+Kronos-base the bot gives the model the most recent `512 - steps` candles (506 for the default 6-candle forecast)
+and nothing older; Kronos-mini's window is large enough to take all 512. Its paths are then the paths the public
+`KronosPredictor.predict_batch` returns for those same candles, number for number.
 
-`bot/test_fast.py` checks the claim on real numbers, from the same random state: the fast sampler must produce
-the same paths as the reference's own inference loop on that window, and the same paths as the public
-`KronosPredictor.predict_batch` whenever nothing has to be dropped. The deploy workflow runs these tests before
+`bot/test_fast.py` checks that claim from the same random state. The deploy workflow runs these tests before
 every deploy, then repeats the check on the real worker, and `/diag` in the bot repeats it on the live server.
+The check only holds for the model code and library versions in `bot/versions.py`, which are all pinned exactly.
+To take a newer library, change its number there and push: the workflow tests with it before it deploys.
 
-The check only holds for the model code and library versions pinned in `bot/versions.py`. If you change them, the
-tests tell you whether the fast sampler still matches.
+The PC app makes a slightly different call: it hands Kronos all 512 candles and lets it slide its window. Six
+candles more or less should not matter, but with Kronos they do; see the next section.
+
+## How far to trust a result
+
+A result is Kronos's reaction to one slice of history. It is not a measured probability. Three things were
+measured while building the bot, all with the unmodified Kronos weights.
+
+**Tested on the past, the direction was right half the time.** For each market the test walked back through real
+history six candles at a time. At each stop it gave the bot's own code the 512 candles the bot would have loaded
+then, sampled 200 paths with Kronos-small, and compared the result with what the next six candles really did.
+That makes 120 forecasts per market, none overlapping (run on 13 December 2026: about four months of 4-hour
+candles, two to three years of daily ones).
+
+| Market | Forecasts | Real price ended inside the 10–90% band | Median pointed the right way | …among results labelled a lean | …among results labelled unusual |
+|---|---|---|---|---|---|
+| BTC 4h | 120 | 62% | 52% | 50% of 70 | none |
+| BTC 1d | 120 | 56% | 52% | 56% of 71 | 44% of 27 |
+| ETH 4h | 120 | 65% | 52% | 51% of 65 | 1 of 1 |
+| ETH 1d | 120 | 66% | 46% | 46% of 65 | 35% of 23 |
+| LTC 4h | 120 | 48% | 47% | 45% of 64 | 1 of 1 |
+| SOL 4h | 120 | 54% | 44% | 41% of 68 | 2 of 2 |
+| HPG 1d | 120 | 53% | 48% | 53% of 70 | 34% of 29 |
+| AAPL 1d | 120 | 42% | 55% | 53% of 72 | 59% of 27 |
+| **All** | 960 | 56% | 49% | 50% of 545 | 45% of 110 |
+
+Two things to take from it. The band is too narrow: a band that says "8 times in 10" held the real price between
+4 and 7 times in 10. And the direction carried no information in this test: the median pointed the right way in
+49.5% of the 960 forecasts, where a coin gets 50% and chance alone moves that figure by about 3 points either
+way. Results labelled a lean were right 50% of the time. Those in which at least 80% of the paths agreed, leaving
+out the ones labelled unusual, were right 52% of the time (300 results).
+
+It is one test: one forecast length, eight markets, one stretch of time. It does not prove Kronos is useless
+everywhere. It does mean that nothing measured here supports reading a lean as a signal.
+
+**The lean changes with the amount of history.** Same market, same moment, only the number of candles handed to
+Kronos differs. Share of paths that end higher after 6 candles (one snapshot per market, 20,000 paths per cell,
+800 to 1,500 for the last row):
+
+| History given to Kronos | BTC 4h | ETH 1d | LTC 15m | HPG 1d |
+|---|---|---|---|---|
+| 506 candles (the bot) | 27% | 86% | 33% | 78% |
+| 504 | 33% | 90% | 31% | 82% |
+| 500 | 42% | 93% | 16% | 90% |
+| 480 | 80% | 90% | 5% | 87% |
+| 400 | 48% | 99% | 42% | 95% |
+| 256 | 69% | 99% | 52% | 95% |
+| 512, window sliding (the PC app) | 32% | 66% | 34% | 53% |
+
+A lean that flips when 26 old candles are left out is not telling you much about the next six.
+
+**Far from its recent average, Kronos predicts a snap back.** On the day this was written, a weekly AAPL chart
+after ten years of rising gave a median of -56% in six weeks with no path ending higher, and daily BTC after a
+fall gave +12% in six days with 98% of paths higher. Kronos-base answered the same way. In the cases tried, the
+further the last price was from the average of the candles shown, the harder the paths jumped back toward it.
+Daily and weekly charts are where a price is most often far from that average.
+
+What the bot does about it: it works out how far that market usually moves over the same number of candles
+(`render.usual_move`: about the size nine in ten of its moves stay under, estimated from its single-candle moves
+and, when the history holds at least 100 stretches of that length, also measured over them; the larger of the
+two counts). When the median move is larger than that, the result is delivered with the label **Dự báo bất
+thường** and the comparison, not as a lean. This catches the absurd cases only. A result without the label is
+not confirmed by it.
+
+So use the bot to see the range Kronos expects (knowing the real range is wider) and to compare timeframes, and
+take a lean as a reason to look at the chart, not as a signal.
 
 ## One-time setup
 
 1. In Telegram, message **@BotFather**, send `/newbot`, and copy the token it gives you.
-2. On modal.com: **Settings → API Tokens → New Token**. Copy the token ID and token secret. No payment method is
-   needed.
+2. On modal.com: **Settings → API Tokens → New Token**. Copy the token ID and token secret. The bot runs on CPUs
+   only and fits in the compute Modal includes each month on its free plan, so it was set up without a payment
+   method.
 3. In this repository: **Settings → Secrets and variables → Actions → New repository secret**. Add three secrets:
    `TELEGRAM_TOKEN`, `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET`.
 4. Open the **Actions** tab, choose **Deploy Telegram bot**, and press **Run workflow**. The first deploy takes
    about 5 minutes.
 5. Open your bot in Telegram and send `/start`. The first account to do this becomes the owner; the bot ignores
    everyone else. Do it straight away (or even before step 4: Telegram keeps the message until the bot is up).
-   To fix the owner in advance instead, add a repository secret `KRONOS_OWNER_ID` with your numeric Telegram id.
+   To fix the owner in advance instead, add a repository secret `KRONOS_OWNER_ID` with your numeric Telegram id
+   (digits only; a secret, not a variable, because the deploy log is public and prints variables).
 
 After that, every push to `main` that touches `bot/` runs the tests and redeploys the bot automatically.
+
+### If something goes wrong with the owner or the token
+
+- **The bot answers "bot riêng" to you** (someone else sent `/start` first): open **Actions → Deploy Telegram
+  bot → Run workflow**, tick **Forget the bot's owner**, run it, then send `/start` again. The last step of every
+  run says whether the bot has an owner, never who.
+- **The bot token leaked**: send `/revoke` to @BotFather, put the new token in the `TELEGRAM_TOKEN` secret, and
+  run the workflow again. The old token stops working at once.
 
 ## Using it
 
@@ -67,9 +140,10 @@ HOSE:HPG D1    NASDAQ:AAPL H1    FX:EURUSD H4    OANDA:XAUUSD D1
 Defaults when you leave something out: USDT pair, perpetual (add `spot` for spot), H4, the next 6 candles,
 500 paths, Kronos-small. Send a `.csv` file to forecast from your own data (for example a TradingView "Export
 chart data" file); the bot reads the candle size from the file, and an optional caption such as `300 base` sets
-paths and model.
-`/help` shows this in the chat. `/diag` reports which exchanges the server can reach, how fast it is, and whether
-the fast sampler still matches the reference.
+paths and model. Times in the file are read as UTC. A last candle that is still forming is left out when the
+bot can tell (the file is recent and the market trades straight after that candle).
+`/help` shows this in the chat. `/diag` reports which exchanges the server can reach, how fast it is, whether the
+fast sampler still matches the reference, and the last few errors.
 
 Limits: up to 1000 paths, 200 candles ahead, and 30,000 path-candles per forecast.
 
@@ -81,7 +155,7 @@ If `/diag` shows the exchange you want is blocked, add a repository **variable**
 ## Testing locally
 
 ```
-python -m pytest bot/test_parse.py bot/test_core.py                  # parser and message handling (no network)
+python -m pytest bot/test_parse.py bot/test_market.py bot/test_core.py bot/test_render.py   # no network, no torch
 KRONOS_CODE_DIR=/path/to/Kronos python -m pytest bot/test_fast.py    # fast sampler vs reference (needs torch)
 ```
 
