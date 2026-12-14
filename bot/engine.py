@@ -50,15 +50,17 @@ def history_used(model: str, n_rows: int, steps: int) -> int:
     return fast.history_length(n_rows, MODELS[model][2], steps)
 
 
-def sample_paths(model: str, rows: list, ts: list, future_ts: list, n_paths: int, seed: int = 0) -> list:
+def sample_paths(model: str, rows: list, ts: list, future_ts: list, n_paths: int, seed: int = 0,
+                 T: float = 1.0, top_p: float = 0.9, top_k: int = 0) -> list:
     """rows: [[open, high, low, close, volume], ...]; ts / future_ts: epoch seconds. Returns n_paths x steps closes.
 
     Uses the prefix-cached sampler (bot/fast.py), which gives the reference sampler's results on the most recent
-    `context - steps` candles at a small fraction of the cost.
+    `context - steps` candles at a small fraction of the cost. T, top_p and top_k are Kronos's own sampling settings
+    (upstream ignores top_p whenever top_k is above 0).
     """
     pred = predictor(model)  # before seeding: building a model draws random numbers (layer initialisation)
     torch.manual_seed(seed)
-    return fast.sample(pred, rows, ts, future_ts, n_paths).tolist()
+    return fast.sample(pred, rows, ts, future_ts, n_paths, T=T, top_k=top_k, top_p=top_p).tolist()
 
 
 def _reference_batches(pred: KronosPredictor, rows: list, ts: list, future_ts: list, batches: list) -> list:

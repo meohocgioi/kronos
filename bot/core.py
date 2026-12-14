@@ -9,6 +9,7 @@ import io
 import json
 import math
 import os
+import re
 import secrets
 import time
 import traceback
@@ -19,34 +20,54 @@ from typing import Callable
 import numpy as np
 import requests
 
-from . import market, render, store
+from . import market, render, rich, store
+from . import settings as cfg
 from .parse import DEFAULT_STEPS, INTERVALS, MAX_PATHS, MAX_STEPS, MAX_WORK, TF_LABEL, ParseError, Req, parse
 
 LOOKBACK = 512
-HELP = """<b>Kronos Forecast</b> — gõ mã để xem dự báo.
+EXAMPLES = [
+    ("#LTC:Binance H4 500", "LTC perp Binance, nến 4h, 500 paths"),
+    ("btc d1", "BTC, nến ngày"),
+    ("sol bybit m15 300 tới 3 giờ", "SOL Bybit, nến 15 phút, 300 paths, dự báo 3 giờ"),
+    ("eth h4 30 nến base", "30 nến tới, model base"),
+    ("eth/btc okx d1 spot", "cặp ETH/BTC spot trên OKX"),
+    ("HOSE:HPG D1", "cổ phiếu Việt Nam"),
+    ("NASDAQ:AAPL H1", "cổ phiếu Mỹ"),
+    ("FX:EURUSD H4", "forex"),
+    ("OANDA:XAUUSD D1", "vàng"),
+]
+CAVEAT = ("Kronos chỉ nhìn giá và khối lượng của khoảng 500 nến gần nhất. Thử lại 960 dự báo trên dữ liệu quá khứ của 8 mã, "
+          "hướng dự báo chỉ đúng khoảng một nửa số lần (ngang tung đồng xu), và giá thật nằm trong dải 10–90% khoảng 6/10 lần "
+          "chứ không phải 8/10. Vì vậy hãy xem đây là tham khảo, đừng coi hướng là tín hiệu mua bán.",
+          "Hướng dự báo có thể đổi khi đổi khung nến, và với mã vừa tăng hoặc giảm mạnh (hay gặp ở D1, W1) model hay đoán giá "
+          "bật ngược về mức trung bình. Khi mức đó vượt quá biến động thường thấy của mã, bot ghi “Dự báo bất thường” thay cho hướng.")
 
-<b>Ví dụ</b>
-<code>#LTC:Binance H4 500</code> — LTC perp Binance, nến 4h, 500 paths
-<code>btc d1</code> — BTC, nến ngày
-<code>sol bybit m15 300 tới 3 giờ</code>
-<code>eth h4 30 nến base</code> — 30 nến tới, model base
-<code>eth/btc okx d1 spot</code>
-<code>HOSE:HPG D1</code> · <code>NASDAQ:AAPL H1</code> · <code>FX:EURUSD H4</code> · <code>OANDA:XAUUSD D1</code>
 
-<b>Mặc định</b> (khi bạn không ghi)
-• Cặp USDT, hợp đồng perp; thêm <code>spot</code> nếu muốn spot
-• Nến H4, dự báo 6 nến tới, 500 paths, model small
-• Sàn: Binance → OKX → Bybit, sàn nào lấy được thì dùng
-
-<b>Khung nến:</b> M1 M5 M15 M30 H1 H2 H4 H6 H12 D1 W1
-<b>Dự báo bao xa:</b> <code>tới 3 ngày</code>, <code>tới 12 giờ</code>, <code>30 nến</code>
-<b>Model:</b> <code>mini</code>, <code>small</code>, <code>base</code>
-<b>File CSV:</b> gửi file là bot tự nhận khung nến; chú thích tuỳ chọn, ví dụ <code>300 base</code>
-
-<b>Lưu ý:</b> Kronos chỉ nhìn giá và khối lượng của khoảng 500 nến gần nhất. Thử lại 960 dự báo trên dữ liệu quá khứ của 8 mã, hướng dự báo chỉ đúng khoảng một nửa số lần (ngang tung đồng xu), và giá thật nằm trong dải 10–90% khoảng 6/10 lần chứ không phải 8/10. Vì vậy hãy xem đây là tham khảo, đừng coi hướng là tín hiệu mua bán.
-Hướng dự báo có thể đổi khi đổi khung nến, và với mã vừa tăng hoặc giảm mạnh (hay gặp ở D1, W1) model hay đoán giá bật ngược về mức trung bình. Khi mức đó vượt quá biến động thường thấy của mã, bot ghi <b>Dự báo bất thường</b> thay cho hướng.
-
-/help — xem lại hướng dẫn · /diag — kiểm tra máy chủ và kết nối tới các sàn"""
+def help_html(s: dict, note: str | None = None) -> str:
+    """The /help message. s: the owner's settings, so the defaults shown are the ones in force."""
+    code = lambda t: f"<code>{rich.esc(t)}</code>"
+    out = [f"<p>{rich.esc(note)}</p>" if note else "",
+           "<h3>Kronos Forecast</h3><p>Gõ mã để xem dự báo.</p>",
+           "<h4>Ví dụ</h4>",
+           rich.ul([f"{code(c)} — {rich.esc(what)}" for c, what in EXAMPLES]),
+           "<h4>Mặc định (khi bạn không ghi)</h4>",
+           f"<p>{rich.esc(cfg.summary(s))}</p><p>Cặp USDT nếu chỉ ghi tên coin. Đổi các mặc định này bằng /setting.</p>",
+           "<h4>Cách ghi</h4>",
+           rich.table([
+               ("Khung nến", "M1 M5 M15 M30 H1 H2 H4 H6 H12 D1 W1"),
+               ("Dự báo bao xa", f"{code('tới 3 ngày')}, {code('tới 12 giờ')}, {code('30 nến')}"),
+               ("Số paths", "một số đứng riêng, ví dụ " + code("300")),
+               ("Model", f"{code('mini')}, {code('small')}, {code('base')}"),
+               ("Thị trường", f"{code('perp')} hoặc {code('spot')}"),
+               ("File CSV", "gửi file là bot tự nhận khung nến; chú thích tuỳ chọn, ví dụ " + code("300 base")),
+           ]),
+           "<h4>Lưu ý</h4>",
+           "".join(f"<blockquote>{rich.esc(c)}</blockquote>" for c in CAVEAT),
+           rich.row([rich.button("▶️ BTC H4", data="ex:btc h4"), rich.button("▶️ ETH D1", data="ex:eth d1"),
+                     rich.button("▶️ HPG D1", data="ex:HOSE:HPG d1")]),
+           rich.row([rich.button("⚙️ Cài đặt", data="cmd:setting"), rich.button("🔧 Kiểm tra máy chủ", data="cmd:diag")]),
+           "<footer>/help — hướng dẫn · /setting — thông số Kronos · /diag — kiểm tra máy chủ và kết nối tới các sàn</footer>"]
+    return "".join(out)
 
 
 @dataclass
@@ -64,6 +85,9 @@ class Ctx:
     reload: Callable[[], None] = lambda: None       # refresh data_dir before reading
     api: str = "https://api.telegram.org"
     sent: list = field(default_factory=list)        # filled in tests
+    refused: list = field(default_factory=list)     # (method, Telegram's reason) for every call that failed
+    strict: bool = False                            # True: a refused rich message is not sent again as plain text
+    rich_failed: bool = False                       # a refusal was already noted for /diag during this update
 
 
 def scrub(ctx: Ctx, text: str) -> str:
@@ -74,16 +98,69 @@ def scrub(ctx: Ctx, text: str) -> str:
 def tg(ctx: Ctx, method: str, files: dict | None = None, timeout: float = 60, **params) -> dict:
     if isinstance(params.get("text"), str):
         params["text"] = params["text"][:4000]  # Telegram refuses messages over 4096 characters
-    data = {k: (json.dumps(v) if isinstance(v, (dict, list)) else v) for k, v in params.items() if v is not None}
+    data = {k: (json.dumps(v) if isinstance(v, (dict, list, bool)) else v) for k, v in params.items() if v is not None}
     try:
         r = requests.post(f"{ctx.api}/bot{ctx.token}/{method}", data=data, files=files, timeout=timeout)
         out = r.json()
     except Exception as e:
         print(f"[tg] {method} failed: {type(e).__name__}: {scrub(ctx, str(e))[:300]}", flush=True)
+        ctx.refused.append((method, f"{type(e).__name__} (không gọi được Telegram)"))
         return {}
     if not out.get("ok"):
         print(f"[tg] {method} -> {out.get('description')}", flush=True)
-    return out.get("result") or {}
+        ctx.refused.append((method, str(out.get("description"))[:300]))
+    result = out.get("result")
+    return result if isinstance(result, dict) else {"ok": True} if result else {}
+
+
+def send(ctx: Ctx, chat_id: int, body: str, photo: bytes | None = None, edit: int | None = None, detect: bool = False,
+         quiet: bool = False, fallback: Callable[[], dict] | None = None, timeout: float = 60) -> dict:
+    """Send (or, with edit=message id, replace) a Telegram rich message. body: rich HTML, see bot/rich.py.
+
+    photo: PNG bytes shown where the body has <img src="tg://photo?id=chart"/>.
+    detect: let Telegram turn /commands, links and the like in the text into something to tap. Off by default: a
+    message full of prices would get some of them read as phone numbers.
+    If Telegram refuses the rich form, the same content goes out the plain way (fallback(), or the text without its
+    buttons), so the owner is never left without an answer; the refusal is kept for /diag.
+    """
+    msg: dict = {"html": body[:rich.LIMIT]}
+    if not detect:
+        msg["skip_entity_detection"] = True
+    files = None
+    if photo is not None:
+        msg["media"] = [{"id": render.PHOTO_ID, "media": {"type": "photo", "media": f"attach://{render.PHOTO_ID}"}}]
+        files = {render.PHOTO_ID: ("kronos.png", photo, "image/png")}
+    seen = len(ctx.refused)
+    if edit:
+        out = tg(ctx, "editMessageText", timeout=timeout, chat_id=chat_id, message_id=edit, rich_message=msg)
+    else:
+        out = tg(ctx, "sendRichMessage", files=files, timeout=timeout, chat_id=chat_id, rich_message=msg,
+                 disable_notification=True if quiet else None)
+    if out or ctx.strict:
+        return out
+    why = ctx.refused[seen][1] if len(ctx.refused) > seen else ""
+    if "not modified" in why:  # an edit that changes nothing (the same button pressed twice) is not a failure
+        return {"ok": True}
+    if not ctx.rich_failed:  # once per update is enough for /diag
+        ctx.rich_failed = True
+        try:
+            store.add_error(ctx.data_dir, "tin nhắn rich bị Telegram từ chối, đã gửi dạng thường", why)
+            ctx.commit()
+        except Exception:
+            traceback.print_exc()
+    if fallback:
+        return fallback()
+    text = rich.plain(body)
+    if edit:
+        return tg(ctx, "editMessageText", timeout=timeout, chat_id=chat_id, message_id=edit, text=text)
+    if photo is not None:
+        return tg(ctx, "sendPhoto", files={"photo": ("kronos.png", photo, "image/png")}, timeout=timeout, chat_id=chat_id, caption=text[:1000])
+    return tg(ctx, "sendMessage", timeout=timeout, chat_id=chat_id, text=text)
+
+
+def say(ctx: Ctx, chat_id: int, text: str, edit: int | None = None, quiet: bool = False) -> dict:
+    """A short plain-text answer, as a rich message."""
+    return send(ctx, chat_id, rich.p(text), edit=edit, detect=True, quiet=quiet)
 
 
 # ---------------------------------------------------------------- state
@@ -145,6 +222,17 @@ def keyboard(rid: str, req: Req, url: str) -> dict:
     return {"inline_keyboard": rows}
 
 
+def buttons(rid: str, req: Req, url: str) -> str:
+    """The same buttons as keyboard(), as rows inside a rich message."""
+    rows = [rich.row([rich.button("📈 Biểu đồ tương tác", url=url, style="primary")])]
+    if req.kind != "csv":
+        tfs = [t for t in ("1h", "4h", "1d", "1w") if t != req.interval][:3]
+        rows.append(rich.row([rich.button("🔁 Lại", data=f"re:{rid}")] + [rich.button(TF_LABEL[t], data=f"tf:{rid}:{t}") for t in tfs]))
+        rows.append(rich.row([rich.button(f"{n} paths", data=f"p:{rid}:{n}") for n in (200, 500, 1000) if n != req.paths][:2] +
+                             [rich.button(f"{n} nến", data=f"st:{rid}:{n}") for n in (6, 12, 30) if n != req.steps][:2]))
+    return "".join(rows)
+
+
 SMALL_STD, SAFE_STD = 1e-3, 1e-2
 
 
@@ -176,14 +264,11 @@ def infer_interval(ts) -> str | None:
 
 
 def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
-    status = tg(ctx, "sendMessage", chat_id=chat_id, text=f"⏳ {describe(req)}\nĐang lấy dữ liệu…")
+    status = say(ctx, chat_id, f"⏳ {describe(req)}\nĐang lấy dữ liệu…")
     mid = status.get("message_id")
 
-    def say(text: str) -> None:
-        if mid:
-            tg(ctx, "editMessageText", chat_id=chat_id, message_id=mid, text=text)
-        else:
-            tg(ctx, "sendMessage", chat_id=chat_id, text=text)
+    def tell(text: str) -> None:
+        say(ctx, chat_id, text, edit=mid)
 
     try:
         if ctx.warm:
@@ -240,14 +325,15 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
                                  f"Giảm còn khoảng {fits} paths hoặc dự báo ít nến hơn.")
             req.paths = fits  # nobody asked for the default number; use what fits this horizon
 
-        say(f"🧠 {mk.label} · {mk.source} · {TF_LABEL.get(req.interval, req.interval)}\n"
-            f"Đang chạy Kronos-{req.model}: {req.paths} paths × {steps} nến…")
+        tell(f"🧠 {mk.label} · {mk.source} · {TF_LABEL.get(req.interval, req.interval)}\n"
+             f"Đang chạy Kronos-{req.model}: {req.paths} paths × {steps} nến…")
         df = mk.df
-        kp, kv = unit_scale(prices)  # 1, 1 except for prices or volumes too small for Kronos's normalisation
-        rows = prices if kp == kv == 1 else prices * np.array([kp, kp, kp, kp, kv])
+        given = prices[-req.history:] if req.history else prices  # the owner may give Kronos a shorter history (/setting)
+        kp, kv = unit_scale(given)  # 1, 1 except for prices or volumes too small for Kronos's normalisation
+        rows = given if kp == kv == 1 else given * np.array([kp, kp, kp, kp, kv])
         t0 = time.time()
-        out = ctx.forecast(req.model, rows.tolist(), [render.epoch(t) for t in df["timestamps"]],
-                           [render.epoch(t) for t in future], req.paths)
+        out = ctx.forecast(req.model, rows.tolist(), [render.epoch(t) for t in df["timestamps"]][-len(rows):],
+                           [render.epoch(t) for t in future], req.paths, T=req.temp, top_p=req.top_p, top_k=req.top_k)
         took = time.time() - t0
         paths = np.asarray(out["paths"], dtype="float64") / kp
         if paths.ndim != 2 or paths.shape[1] != steps or not np.isfinite(paths).all():
@@ -258,7 +344,7 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
         if r["floored_pct"] > 50:
             raise market.DataError("Kronos cho giá âm ở hơn nửa số đường giá: mã này đã rơi quá sâu trong các nến gần đây, "
                                    "ngoài thang đo mà model dùng được. Bạn thử khung nến nhỏ hơn nhé.")
-        r["history"] = out.get("history", len(df))
+        r["history"] = out.get("history", len(rows))
         img = render.png(r, iv)
         url = f"{ctx.base_url}/c/{rid}"
         unsaved = None
@@ -270,28 +356,31 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
             traceback.print_exc()
             unsaved, url = e, None
 
-        text = render.caption(r, url, iv) + ("" if url else "\n(Không lưu được kết quả nên lần này không có link và nút bấm.)")
-        sent = tg(ctx, "sendPhoto", files={"photo": ("kronos.png", img, "image/png")}, chat_id=chat_id,
-                  caption=text, parse_mode="HTML", reply_markup=keyboard(rid, req, url) if url else None)
+        def old_way() -> dict:  # only if Telegram refuses the rich message
+            text = render.caption(r, url, iv) + ("" if url else "\n(Không lưu được kết quả nên lần này không có link và nút bấm.)")
+            return tg(ctx, "sendPhoto", files={"photo": ("kronos.png", img, "image/png")}, chat_id=chat_id,
+                      caption=text, parse_mode="HTML", reply_markup=keyboard(rid, req, url) if url else None)
+
+        sent = send(ctx, chat_id, render.rich_result(r, url, iv, buttons(rid, req, url) if url else ""), photo=img, fallback=old_way)
         ctx.sent.append(r)
         print(f"[run] {describe(req)} -> {rid}: sampling {r['seconds']}s on {r['device']}", flush=True)
         if sent and mid:
             tg(ctx, "deleteMessage", chat_id=chat_id, message_id=mid)
         elif not sent:
-            say(f"Đã có kết quả nhưng không gửi được ảnh. Xem tại: {url}" if url else
-                "Đã có kết quả nhưng không gửi được ảnh, bạn thử lại nhé.")
+            tell(f"Đã có kết quả nhưng không gửi được ảnh. Xem tại: {url}" if url else
+                 "Đã có kết quả nhưng không gửi được ảnh, bạn thử lại nhé.")
         if unsaved:  # after the reply: writing the note commits the storage, which can take long while storage is failing
             note_error(ctx, "lưu kết quả " + describe(req), unsaved)
     except (ParseError, market.DataError) as e:
-        say(f"⚠️ {e}")
+        tell(f"⚠️ {e}")
     except Exception as e:
         traceback.print_exc()
-        say(f"❌ Có lỗi khi chạy dự báo: {type(e).__name__}: {scrub(ctx, str(e))[:300]}\nBạn thử lại sau ít phút nhé.")
+        tell(f"❌ Có lỗi khi chạy dự báo: {type(e).__name__}: {scrub(ctx, str(e))[:300]}\nBạn thử lại sau ít phút nhé.")
         note_error(ctx, describe(req), e)
     except BaseException:  # the server is taking this worker away (preemption, time limit): don't leave "Đang chạy…" behind
         if mid:
-            tg(ctx, "editMessageText", timeout=8, chat_id=chat_id, message_id=mid,
-               text="⚠️ Máy chủ ngắt giữa chừng. Nếu vài phút nữa chưa có kết quả, bạn gửi lại lệnh nhé.")
+            tg(ctx, "editMessageText", timeout=8, chat_id=chat_id, message_id=mid, rich_message={
+                "html": rich.p("⚠️ Máy chủ ngắt giữa chừng. Nếu vài phút nữa chưa có kết quả, bạn gửi lại lệnh nhé.")})
         raise
 
 
@@ -340,17 +429,81 @@ def diag_lines(ctx: Ctx) -> list[str]:
     return lines
 
 
+def diag_html(lines: list[str], errors: list) -> str:
+    out = ["<h3>🔧 Kiểm tra máy chủ</h3>", rich.ul([rich.esc(l) for l in lines]), "<h4>Lỗi gần đây</h4>"]
+    if errors:
+        out.append(rich.ul([rich.esc(f"{e.get('at', '?')} · {e.get('what', '')} → {e.get('error', '')}"[:300]) for e in errors]))
+    else:
+        out.append("<p>Không có.</p>")
+    out.append(rich.row([rich.button("⚙️ Cài đặt", data="cmd:setting"), rich.button("❓ Hướng dẫn", data="cmd:help")]))
+    return "".join(out)
+
+
 def diag(ctx: Ctx, chat_id: int, owner: int | None = None) -> None:
-    tg(ctx, "sendMessage", chat_id=chat_id, text="Đang kiểm tra, chờ khoảng nửa phút…")
+    say(ctx, chat_id, "Đang kiểm tra, chờ khoảng nửa phút…")
     lines = diag_lines(ctx)
     # Only in the owner's own chat, never in diag_lines: the deploy log that prints those is public.
     if owner:
         lines.append(f"Chủ bot: ID Telegram {owner} ("
                      + ("cố định bằng KRONOS_OWNER_ID)" if ctx.owner else "người đầu tiên gõ /start; muốn cố định thì đặt secret KRONOS_OWNER_ID)"))
     errors = store.read_errors(ctx.data_dir)[-5:]
-    lines.append("Lỗi gần đây: " + ("không có" if not errors else ""))
-    lines += [f"• {e.get('at', '?')} · {e.get('what', '')} → {e.get('error', '')}"[:300] for e in errors]
-    tg(ctx, "sendMessage", chat_id=chat_id, text="\n".join(lines))
+    send(ctx, chat_id, diag_html(lines, errors))
+
+
+# ---------------------------------------------------------------- settings
+
+RESET_WORDS = ("reset", "default", "macdinh", "mặcđịnh", "mặc định", "mac dinh")
+
+
+def settings_note(ctx: Ctx, s: dict, note: str | None) -> str | None:
+    """What was just changed, plus a word when the default paths and candles together are more than one forecast may use."""
+    if s["paths"] * s["steps"] > ctx.max_work:
+        fits = max(4, ctx.max_work // s["steps"])
+        note = ((note + " ") if note else "") + f"Với {s['steps']} nến, bot sẽ tự giảm còn {fits} paths mỗi dự báo."
+    return note
+
+
+def change_settings(ctx: Ctx, state: dict, pairs: list[tuple[str, str]] | None) -> tuple[dict, str]:
+    """Apply (name, text) pairs, or reset when pairs is None; store; return the settings in force and what to say."""
+    now = cfg.load(state)
+    if pairs is None:
+        new, said = dict(cfg.DEFAULTS), "Đã đưa mọi thông số về mặc định."
+    else:
+        new, done = now, []
+        for name, text in pairs:
+            new, spec = cfg.set_value(new, name, text)
+            done.append(f"{spec.label} → {spec.show(new[spec.key])}")
+        said = "Đã đổi: " + "; ".join(done) + "."
+    if new != now:
+        save_state(ctx, {**state, "settings": cfg.changed(new)})
+    return new, said
+
+
+def setting_command(ctx: Ctx, chat_id: int, state: dict, text: str) -> None:
+    """/setting · /setting paths 300 · /setting t 0.8 model base · /setting reset"""
+    words = [w for w in re.split(r"[\s=:;]+|,(?!\d)", text.strip()) if w][1:]
+    s, note = cfg.load(state), None
+    try:
+        if " ".join(words).lower() in RESET_WORDS:
+            s, note = change_settings(ctx, state, None)
+        elif len(words) % 2:
+            raise cfg.SettingError("Mỗi thông số cần một giá trị đi kèm, ví dụ: /setting paths 300")
+        elif words:
+            s, note = change_settings(ctx, state, list(zip(words[::2], words[1::2])))
+    except cfg.SettingError as e:
+        note = f"⚠️ {e}"
+    send(ctx, chat_id, cfg.view(s, settings_note(ctx, s, note)), detect=True)
+
+
+def setting_button(ctx: Ctx, chat_id: int, state: dict, rest: str, mid: int | None) -> None:
+    """A button of the /setting message: store the value and redraw that same message."""
+    key, _, value = rest.partition(":")
+    s, note = cfg.load(state), None
+    try:
+        s, note = change_settings(ctx, state, None if key == "reset" else [(key, value)])
+    except cfg.SettingError as e:
+        note = f"⚠️ {e}"
+    send(ctx, chat_id, cfg.view(s, settings_note(ctx, s, note)), edit=mid, detect=True)
 
 
 # ---------------------------------------------------------------- updates
@@ -369,7 +522,7 @@ def handle_update(ctx: Ctx, update: dict) -> None:
     except Exception:
         # Nothing is decided about ownership here. In production only the owner's messages (or a first /start) get
         # this far, so the sender may be told; the error is raised again so the failed call shows up on the server.
-        tg(ctx, "sendMessage", chat_id=chat_id, text="⚠️ Bot chưa đọc được bộ nhớ lưu trữ. Bạn gửi lại lệnh sau ít phút nhé.")
+        say(ctx, chat_id, "⚠️ Bot chưa đọc được bộ nhớ lưu trữ. Bạn gửi lại lệnh sau ít phút nhé.")
         raise
     owner = ctx.owner or state.get("owner_id")
     text = ((update.get("message") or {}).get("text") or "").strip()
@@ -384,38 +537,59 @@ def handle_update(ctx: Ctx, update: dict) -> None:
                     store.write_json(path, state) if state else path.unlink(missing_ok=True)
                 except Exception:  # the error raised below stays the first one, and the sender is still told
                     traceback.print_exc()
-                tg(ctx, "sendMessage", chat_id=chat_id, text="⚠️ Chưa lưu được chủ bot do lỗi lưu trữ. Bạn gõ /start lại sau ít phút nhé.")
+                say(ctx, chat_id, "⚠️ Chưa lưu được chủ bot do lỗi lưu trữ. Bạn gõ /start lại sau ít phút nhé.")
                 raise
-            tg(ctx, "sendMessage", chat_id=chat_id, parse_mode="HTML",
-               text="✅ Bot đã khóa theo tài khoản của bạn. Từ giờ chỉ bạn ra lệnh được.\n\n" + HELP)
+            send(ctx, chat_id, help_html(cfg.load(state), "✅ Bot đã khóa theo tài khoản của bạn. Từ giờ chỉ bạn ra lệnh được."), detect=True)
         else:
-            tg(ctx, "sendMessage", chat_id=chat_id, text="Gõ /start để bắt đầu.")
+            say(ctx, chat_id, "Gõ /start để bắt đầu.")
         return
     if user["id"] != owner:
         if text.startswith("/start"):
-            tg(ctx, "sendMessage", chat_id=chat_id,
-               text=f"Đây là bot riêng, không nhận lệnh từ tài khoản khác.\n(ID Telegram của bạn: {user['id']})")
+            say(ctx, chat_id, f"Đây là bot riêng, không nhận lệnh từ tài khoản khác.\n(ID Telegram của bạn: {user['id']})")
         return
 
     try:
-        _route(ctx, update, chat_id, text, owner)
+        _route(ctx, update, chat_id, text, owner, state)
     except Exception as e:  # never leave the owner without an answer
         traceback.print_exc()
-        tg(ctx, "sendMessage", chat_id=chat_id,
-           text=f"❌ Có lỗi ngoài dự kiến: {type(e).__name__}: {scrub(ctx, str(e))[:300]}\nBạn thử lại nhé.")
+        say(ctx, chat_id, f"❌ Có lỗi ngoài dự kiến: {type(e).__name__}: {scrub(ctx, str(e))[:300]}\nBạn thử lại nhé.")
         note_error(ctx, text[:60] or "tin nhắn không phải chữ", e)
 
 
-def _route(ctx: Ctx, update: dict, chat_id: int, text: str, owner: int | None = None) -> None:
+def _forecast_text(ctx: Ctx, chat_id: int, text: str, state: dict) -> None:
+    try:
+        req = parse(text, cfg.load(state))
+    except ParseError as e:
+        say(ctx, chat_id, f"⚠️ {e}")
+        return
+    run(ctx, chat_id, req)
+
+
+def _route(ctx: Ctx, update: dict, chat_id: int, text: str, owner: int | None = None, state: dict | None = None) -> None:
+    state = state or {}
     cb = update.get("callback_query")
     if cb:
         if ctx.answer_callbacks:
             tg(ctx, "answerCallbackQuery", callback_query_id=cb.get("id"))
         kind, _, rest = (cb.get("data") or "").partition(":")
+        if kind == "set":
+            setting_button(ctx, chat_id, state, rest, (cb.get("message") or {}).get("message_id"))
+            return
+        if kind == "cmd":
+            if rest == "setting":
+                setting_command(ctx, chat_id, state, "/setting")
+            elif rest == "diag":
+                diag(ctx, chat_id, owner)
+            else:
+                send(ctx, chat_id, help_html(cfg.load(state)), detect=True)
+            return
+        if kind == "ex":  # an example from /help
+            _forecast_text(ctx, chat_id, rest, state)
+            return
         rid, _, arg = rest.partition(":")
         prev = load_result(ctx, rid) if rid else None
         if not prev or not isinstance(prev.get("req"), dict):
-            tg(ctx, "sendMessage", chat_id=chat_id, text="Kết quả này đã cũ, bạn gõ lại lệnh nhé.")
+            say(ctx, chat_id, "Kết quả này đã cũ, bạn gõ lại lệnh nhé.")
             return
         req = Req.from_dict(prev["req"])
         if kind == "tf" and arg in INTERVALS:
@@ -427,7 +601,7 @@ def _route(ctx: Ctx, update: dict, chat_id: int, text: str, owner: int | None = 
         elif kind == "st" and arg.isdigit() and 1 <= int(arg) <= MAX_STEPS:
             req.horizon, req.steps = None, int(arg)
         elif kind != "re":
-            tg(ctx, "sendMessage", chat_id=chat_id, text="Nút này không còn dùng được, bạn gõ lại lệnh nhé.")
+            say(ctx, chat_id, "Nút này không còn dùng được, bạn gõ lại lệnh nhé.")
             return
         run(ctx, chat_id, req)
         return
@@ -436,42 +610,73 @@ def _route(ctx: Ctx, update: dict, chat_id: int, text: str, owner: int | None = 
     doc = m.get("document")
     if doc:
         if not (doc.get("file_name") or "").lower().endswith(".csv"):
-            tg(ctx, "sendMessage", chat_id=chat_id, text="Mình chỉ đọc được file .csv (cột time, open, high, low, close, volume).")
+            say(ctx, chat_id, "Mình chỉ đọc được file .csv (cột time, open, high, low, close, volume).")
             return
         if (doc.get("file_size") or 0) > 5_000_000:
-            tg(ctx, "sendMessage", chat_id=chat_id, text="File lớn quá (tối đa 5 MB).")
+            say(ctx, chat_id, "File lớn quá (tối đa 5 MB).")
             return
         try:
-            req = parse("CSVFILE " + (m.get("caption") or ""))
+            req = parse("CSVFILE " + (m.get("caption") or ""), cfg.load(state))
         except ParseError as e:
-            tg(ctx, "sendMessage", chat_id=chat_id, text=f"⚠️ {e}\nChú thích của file chỉ cần số paths, ví dụ: 300 (bot tự nhận khung nến).")
+            say(ctx, chat_id, f"⚠️ {e}\nChú thích của file chỉ cần số paths, ví dụ: 300 (bot tự nhận khung nến).")
             return
-        req.kind = "csv"
+        req.kind, req.exchange = "csv", None
         info = tg(ctx, "getFile", file_id=doc.get("file_id"))
         try:
             got = requests.get(f"{ctx.api}/file/bot{ctx.token}/{info['file_path']}", timeout=60)
             got.raise_for_status()
             csv_text = got.content.decode("utf-8-sig", "replace")
         except Exception:
-            tg(ctx, "sendMessage", chat_id=chat_id, text="Không tải được file từ Telegram, bạn gửi lại nhé.")
+            say(ctx, chat_id, "Không tải được file từ Telegram, bạn gửi lại nhé.")
             return
         run(ctx, chat_id, req, csv_text)
         return
 
     if not text:
-        tg(ctx, "sendMessage", chat_id=chat_id, text="Mình chỉ đọc tin nhắn chữ và file .csv. Gõ /help để xem cách dùng.")
+        say(ctx, chat_id, "Mình chỉ đọc tin nhắn chữ và file .csv. Gõ /help để xem cách dùng.")
         return
     cmd = text.split()[0].split("@")[0].lower()
     if cmd in ("/start", "/help"):
-        tg(ctx, "sendMessage", chat_id=chat_id, text=HELP, parse_mode="HTML")
+        send(ctx, chat_id, help_html(cfg.load(state)), detect=True)
     elif cmd == "/diag":
         diag(ctx, chat_id, owner)
+    elif cmd in ("/setting", "/settings", "/set", "/caidat"):
+        setting_command(ctx, chat_id, state, text)
     elif cmd.startswith("/") and cmd not in ("/f", "/forecast"):
-        tg(ctx, "sendMessage", chat_id=chat_id, text="Mình không có lệnh đó. Gõ /help để xem cách dùng.")
+        say(ctx, chat_id, "Mình không có lệnh đó. Gõ /help để xem cách dùng.")
     else:
-        try:
-            req = parse(text)
-        except ParseError as e:
-            tg(ctx, "sendMessage", chat_id=chat_id, text=f"⚠️ {e}")
-            return
-        run(ctx, chat_id, req)
+        _forecast_text(ctx, chat_id, text, state)
+
+
+# ---------------------------------------------------------------- self-test against Telegram
+
+def rich_selftest(ctx: Ctx, chat_id: int, r: dict, img: bytes, interval_s: int) -> list[tuple[str, str]]:
+    """Send every kind of message the bot makes to chat_id, silently, and delete each at once: does Telegram accept them?
+
+    Returns (what, "" or Telegram's reason for refusing). Run after a deploy; the rich message format is new and the
+    only real judge of it is Telegram's own server. ctx.strict must be True so nothing falls back to plain text.
+    """
+    s = cfg.load({})
+    req = Req.from_dict(r.get("req") or {})
+    cases = [
+        ("tin nhắn ngắn", lambda: say(ctx, chat_id, "⏳ Kiểm tra tự động sau khi cập nhật bot.\nTin nhắn này tự xoá.", quiet=True)),
+        ("hướng dẫn (/help)", lambda: send(ctx, chat_id, help_html(s, "✅ Kiểm tra"), detect=True, quiet=True)),
+        ("cài đặt (/setting)", lambda: send(ctx, chat_id, cfg.view(s, "Kiểm tra"), detect=True, quiet=True)),
+        ("kiểm tra máy chủ (/diag)", lambda: send(ctx, chat_id, diag_html(["✅ Dòng kiểm tra: 500 paths × 6 nến trong 3.0 giây", "IP ra ngoài: 203.0.113.7"],
+                                                                      [{"at": "01/01 00:00 UTC", "what": "ví dụ", "error": "ValueError: ví dụ"}]), quiet=True)),
+        ("kết quả kèm ảnh và nút bấm", lambda: send(ctx, chat_id, render.rich_result(r, "https://example.com/c/selfcheck", interval_s,
+                                                                                buttons("selfcheck", req, "https://example.com/c/selfcheck")),
+                                                    photo=img, quiet=True)),
+    ]
+    out = []
+    reason = lambda since: ctx.refused[since][1] if len(ctx.refused) > since else "không có câu trả lời"
+    for n, (what, do) in enumerate(cases):
+        since = len(ctx.refused)
+        mid = do().get("message_id")
+        out.append((what, "" if mid else reason(since)))
+        if mid and n == 0:  # a forecast's status message is edited in place: check that too
+            since = len(ctx.refused)
+            out.append(("sửa tin nhắn tại chỗ", "" if say(ctx, chat_id, "🧠 Kiểm tra sửa tin nhắn…", edit=mid) else reason(since)))
+        if mid:
+            tg(ctx, "deleteMessage", chat_id=chat_id, message_id=mid)
+    return out

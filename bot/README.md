@@ -144,10 +144,44 @@ paths and model. Times in the file are read as UTC. A last candle that is still 
 bot can tell (the file is recent and the market trades straight after that candle). On 2-hour and 4-hour candles
 of a market with a lunch break (Vietnam, Hong Kong, China, Japan) the candle before the break is also left out
 until the break is over; export after the afternoon session opens to have it counted.
-`/help` shows this in the chat. `/diag` reports which exchanges the server can reach, how fast it is, whether the
+`/help` shows this in the chat. `/setting` changes the defaults (below). `/diag` reports which exchanges the server can reach, how fast it is, whether the
 fast sampler still matches the reference, and the last few errors.
 
 Limits: up to 1000 paths, 200 candles ahead, and 30,000 path-candles per forecast.
+
+### Settings (`/setting`)
+
+`/setting` shows the defaults a message gets when it does not say, with a row of buttons under each; pressing one
+changes the value and redraws the message. Any other value can be typed: `/setting paths 300`,
+`/setting t 0.8 model base`, `/setting khung H1 nen 18`, `/setting reset`. What a message says still wins.
+
+| Setting | Typed as | Values | Default |
+|---|---|---|---|
+| Model | `model` | mini, small, base | small |
+| Paths | `paths` | 4–1000 | 500 |
+| Candles ahead | `nen` / `steps` | 1–200 | 6 |
+| Timeframe | `khung` / `tf` | M1 … W1 | H4 |
+| Crypto market | `market` | perp, spot | perp |
+| Crypto exchange tried first | `san` / `exchange` | auto, binance, okx, bybit | auto |
+| Temperature | `t` | 0.1–2 | 1 |
+| Top-p | `top_p` | 0.1–1 | 0.9 |
+| Top-k | `top_k` | 1–1024, or 0 for off | off |
+| History candles given to Kronos | `lichsu` / `history` | 64–512, or 0 for as many as fit | as many as fit |
+
+Temperature, top-p and top-k are Kronos's own sampling arguments (`T`, `top_p`, `top_k`), passed through unchanged;
+as in upstream Kronos, top-p is ignored while top-k is on. A result made with non-default sampling says so in its
+footer and on its chart page. The numbers under "How far to trust a result" were measured with the defaults.
+Settings are kept in the bot's state file next to the owner (`bot/settings.py`).
+
+### Rich messages
+
+Every message the bot sends is a Telegram rich message (`sendRichMessage`, Bot API 10.x): the result is one message
+holding the title, the chart, a table of the numbers and the buttons as button rows inside the message
+(`bot/rich.py` builds the HTML). Because the buttons are part of the message, they travel with it when the owner
+forwards a result; anyone else who presses one is told the bot is private. If Telegram ever refuses a rich message,
+the bot sends the same content the old way (photo with caption, inline keyboard) and notes the refusal for `/diag`.
+After every deploy the workflow sends each kind of message to the owner silently and deletes it at once, and fails
+if Telegram refused any; `bot/test_rich.py` checks the HTML against the list of tags Telegram supports.
 
 ## Changing the region
 
@@ -157,7 +191,7 @@ If `/diag` shows the exchange you want is blocked, add a repository **variable**
 ## Testing locally
 
 ```
-python -m pytest bot/test_parse.py bot/test_market.py bot/test_core.py bot/test_render.py   # no network, no torch
+python -m pytest bot/test_parse.py bot/test_market.py bot/test_core.py bot/test_render.py bot/test_rich.py   # no network, no torch
 KRONOS_CODE_DIR=/path/to/Kronos python -m pytest bot/test_fast.py    # fast sampler vs reference (needs torch)
 ```
 

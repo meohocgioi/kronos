@@ -8,9 +8,11 @@ import math
 import numpy as np
 import pandas as pd
 
+from . import rich
 from .parse import TF_LABEL
 
 SHOW_PATHS = 40
+PHOTO_ID = "chart"  # the name the chart image has inside a rich message
 DISCLAIMER = "Kết quả nghiên cứu, không phải lời khuyên đầu tư."
 ODD_SHARE = 90        # a median forecast larger than this share of the market's own moves is called out, not labelled a lean
 ODD_MIN_MOVES = 100   # stretches of the forecast's length the history must hold before they are measured directly
@@ -158,6 +160,45 @@ def caption(r: dict, url: str | None, interval_s: int) -> str:
     if url:
         lines.insert(-1, f'📈 <a href="{html.escape(url)}">Biểu đồ tương tác</a> (gửi link này cho bạn bè được)')
     return "\n".join(lines)
+
+
+def sampling_note(r: dict) -> str:
+    """The Kronos sampling settings of a result when they differ from upstream's defaults (else empty)."""
+    q = r.get("req") or {}
+    t, top_p, top_k = q.get("temp", 1.0), q.get("top_p", 0.9), q.get("top_k", 0)
+    parts = ([f"T {t:g}"] if t != 1.0 else []) + ([f"top-k {top_k}"] if top_k else [f"top-p {top_p:g}"] if top_p != 0.9 else [])
+    return " · ".join(parts)
+
+
+def rich_result(r: dict, url: str | None, interval_s: int, buttons: str = "", photo: bool = True) -> str:
+    """The result as a Telegram rich message: title, the chart, a table of the numbers, the verdict, the buttons."""
+    d, last, e = r["dec"], r["last"], -1
+    esc = rich.esc
+    icon = "⚠️" if r.get("odd") else "🟢" if r["leans"] > 0 else "🔴" if r["leans"] < 0 else "⚪"
+    rows = [
+        ("Giá đóng cửa gần nhất", f"<b>{fmt(last, d)}</b>"),
+        ("Median", f"<b>{fmt(r['p50'][e], d)}</b> ({pct(r['p50'][e], last)})"),
+        ("Dải 10–90%", f"{fmt(r['p10'][e], d)} – {fmt(r['p90'][e], d)}"),
+        ("Dải 10–90% so với giá", f"{pct(r['p10'][e], last)} … {pct(r['p90'][e], last)}"),
+        ("Dải 25–75%", f"{fmt(r['p25'][e], d)} – {fmt(r['p75'][e], d)}"),
+        ("Paths kết thúc cao hơn", f"<b>{r['up_pct']:.0f}%</b> / {r['paths_n']}"),
+    ]
+    out = [f"<h3>{esc(title(r))}</h3>",
+           f"<p>Dự báo {r['steps']} nến {r['tf']} → {esc(until(r, interval_s))} ({esc(r['tz'])})</p>"]
+    if photo:
+        out.append(f'<img src="tg://photo?id={PHOTO_ID}"/>')
+    out.append(rich.table(rows))
+    out.append(f"<p>{icon} <b>{esc(r['verdict'])}</b></p>")
+    for note in (" ".join(odd_lines(r)), floored_note(r)):
+        if note:
+            out.append(f"<blockquote>{esc(note)}</blockquote>")
+    if not url:
+        out.append("<p>(Không lưu được kết quả nên lần này không có link và nút bấm.)</p>")
+    out.append(buttons)
+    hist = f" · {r['history']} nến lịch sử" if r.get("history") else ""
+    extra = f" · {sampling_note(r)}" if sampling_note(r) else ""
+    out.append(f"<footer>{esc(r['model'])} · {r['paths_n']} paths{hist}{esc(extra)} · {r['seconds']:.0f}s · {DISCLAIMER}</footer>")
+    return "".join(out)
 
 
 def _fit(text, renderer, right_px: float, min_size: float = 9.0) -> None:

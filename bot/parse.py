@@ -63,6 +63,10 @@ class Req:
     horizon: str | None = None  # ...or this long, e.g. "3d"
     paths: int = DEFAULT_PATHS
     model: str = "small"
+    temp: float = 1.0           # Kronos sampling: temperature, nucleus and top-k cut (0 = off), as upstream's T / top_p / top_k
+    top_p: float = 0.9
+    top_k: int = 0
+    history: int = 0            # candles of history given to Kronos; 0 = as many as the model's window holds
     interval_given: bool = False  # the message named a timeframe (otherwise `interval` is the default)
     paths_given: bool = False     # the message named a number of paths (otherwise the default may be lowered to fit)
     alts: list | None = None      # other readings of the same words, [base, quote, perp], tried in order if the first is listed nowhere
@@ -116,25 +120,26 @@ def _clean(tok: str) -> str:
     return t
 
 
-def parse(text: str) -> Req:
+def parse(text: str, defaults: dict | None = None) -> Req:
+    """defaults: the owner's settings (bot/settings.py) for whatever the message does not say."""
     # Fold what keyboards do to the same text: letters sent as base + combining marks, full-width digits and letters.
     s = unicodedata.normalize("NFKC", text).strip()
     s = re.sub(r"^/(f|forecast|du_bao|dubao)(@\w+)?\b", "", s, flags=re.I).strip().lstrip("#").strip()
     if not s:
         raise ParseError("Bạn chưa ghi mã. Ví dụ: #LTC:Binance H4 500")
     try:
-        return _parse(s, phrases=True)
+        return _parse(s, True, defaults or {})
     except ParseError as first:
         if not first.no_ticker:
             raise
         try:  # perhaps the coin is itself called NEXT, DAY or WEEK: read the message again word by word
-            return _parse(s, phrases=False)
+            return _parse(s, False, defaults or {})
         except ParseError:
             raise first
 
 
-def _parse(s: str, phrases: bool) -> Req:
-    req = Req()
+def _parse(s: str, phrases: bool, d: dict) -> Req:
+    req = Req(**{k: d[k] for k in ("interval", "paths", "model", "temp", "top_p", "top_k", "history") if k in d})
     capital_m = None  # "next 1M": minutes or months, decided once the timeframe is known
 
     def cut(m: re.Match) -> str:
@@ -272,10 +277,12 @@ def _parse(s: str, phrases: bool) -> Req:
         if market_word:
             req.perp = market_word == "perp"
         else:  # USDT/USDC pairs default to the perpetual; spot-only venues and other quotes default to spot
-            req.perp = req.quote in ("USDT", "USDC") and req.exchange not in ("coinbase", "kraken")
+            req.perp = req.quote in ("USDT", "USDC") and req.exchange not in ("coinbase", "kraken") and d.get("market") != "spot"
         alts = []
         if req.perp and not market_word:
             alts.append([req.base, req.quote, False])  # nobody asked for the perpetual: a coin without one is read as spot
+        if req.exchange is None and d.get("exchange") in CRYPTO_EXCHANGES:
+            req.exchange = d["exchange"]  # the owner's usual exchange; the others are still tried when it lacks the pair
         if market_word != "perp" and req.quote == "USDT" and tk == req.base and re.fullmatch(r"[A-Z0-9]{2,17}(BTC|ETH)", tk):
             alts.append([tk[:-3], tk[-3:], False])     # ETHBTC: the coin ETHBTC first, then ETH priced in BTC
         if req.quote in ("USD", "EUR") and tk == req.base + req.quote:
@@ -288,7 +295,7 @@ def _parse(s: str, phrases: bool) -> Req:
     if req.steps is not None and not 1 <= req.steps <= MAX_STEPS:
         raise ParseError(f"Số nến dự báo phải từ 1 đến {MAX_STEPS}.")
     if req.steps is None and req.horizon is None:
-        req.steps = DEFAULT_STEPS
+        req.steps = d.get("steps", DEFAULT_STEPS)
     return req
 
 

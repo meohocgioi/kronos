@@ -63,10 +63,11 @@ worker_image = (
 )
 
 
-def _forecast(model: str, rows: list, ts: list, future_ts: list, n_paths: int) -> dict:
+def _forecast(model: str, rows: list, ts: list, future_ts: list, n_paths: int, T: float = 1.0, top_p: float = 0.9,
+              top_k: int = 0) -> dict:
     from bot import engine
     t0 = time.time()
-    paths = engine.sample_paths(model, rows, ts, future_ts, n_paths)
+    paths = engine.sample_paths(model, rows, ts, future_ts, n_paths, T=T, top_p=top_p, top_k=top_k)
     return {"paths": paths, "seconds": time.time() - t0, "device": engine.device_name(),
             "history": engine.history_used(model, len(rows), len(future_ts))}
 
@@ -179,6 +180,44 @@ def check_page() -> None:
     print("A result stored by a worker is served by the web endpoint (page and image).")
 
 
+@app.function(image=worker_image, secrets=[secret], volumes={str(DATA): vol}, region=REGION, cpu=CORES, memory=3072, timeout=600)
+def rich_selftest() -> list:
+    """Send each kind of message the bot makes to the owner, silently, and delete it at once. Returns [what, refusal or ""].
+
+    Telegram's server is the only judge of the rich message format, so this runs after every deploy.
+    Nothing that identifies the owner is returned: the deploy log that prints the result is public.
+    """
+    import pandas as pd
+
+    from bot import core, engine, market, render, store
+
+    vol.reload()
+    owner = _forced_owner() or store.read_state(DATA).get("owner_id")
+    if not owner:
+        return [["chưa có chủ bot nên chưa kiểm tra được với Telegram", "skipped"]]
+    rows, ts, fut = engine._synthetic()
+    df = pd.DataFrame(rows, columns=["open", "high", "low", "close", "volume"])
+    df["timestamps"] = pd.to_datetime(ts, unit="s")
+    mk = market.Market(df, "kiểm tra tự động", "UTC", True, "Dữ liệu giả lập")
+    future = market.future_index(df["timestamps"], 3600, True, steps=6)
+    f = _forecast("small", rows, ts, fut(6), 50)
+    r = render.summarize("selfcheck", core.Req(base="TEST", interval="1h", steps=6, paths=50).to_dict(), mk, future,
+                         f["paths"], f["seconds"], f["device"])
+    r["history"] = f["history"]
+    ctx = core.Ctx(token=os.environ["TELEGRAM_TOKEN"].strip(), data_dir=DATA, base_url="", forecast=_forecast, strict=True)
+    return [[what, core.scrub(ctx, why).replace(str(owner), "<id>")] for what, why in core.rich_selftest(ctx, owner, r, render.png(r, 3600), 3600)]
+
+
+@app.local_entrypoint()
+def check_rich() -> None:
+    """`modal run -m bot.modal_app::check_rich`, after a deploy: Telegram must accept every kind of rich message the bot sends."""
+    out = rich_selftest.remote()
+    for what, why in out:
+        print(f"{'⏭' if why == 'skipped' else '❌' if why else '✅'} {what}" + (f": {why}" if why and why != "skipped" else ""))
+    if any(why and why != "skipped" for _, why in out):
+        raise SystemExit("Telegram refused a rich message. The bot still answers (it falls back to plain messages), but this must be fixed.")
+
+
 @app.function(image=web_image, secrets=[secret], volumes={str(DATA): vol}, timeout=120)
 def owner_admin(reset: bool = False) -> str:
     """Whether the bot has an owner; with reset=True, forget the stored owner so the next /start claims the bot.
@@ -225,7 +264,7 @@ def web_app():
     from fastapi.concurrency import run_in_threadpool
     from fastapi.responses import HTMLResponse, PlainTextResponse
 
-    from bot import store
+    from bot import rich, store
     from bot.util import webhook_secret
 
     api = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
@@ -253,7 +292,7 @@ def web_app():
 
     def reply(chat_id, text: str) -> dict:
         # Telegram runs a Bot API method found in the webhook's answer, so this costs no worker and no extra request.
-        return {"method": "sendMessage", "chat_id": chat_id, "text": text}
+        return {"method": "sendRichMessage", "chat_id": chat_id, "rich_message": {"html": rich.p(text)}}
 
     def base(request: Request) -> str:
         return f"https://{request.headers.get('host', request.url.netloc)}"
@@ -290,6 +329,8 @@ def web_app():
         elif sender != who:
             if text.startswith("/start"):
                 return reply(chat["id"], f"Đây là bot riêng, không nhận lệnh từ tài khoản khác.\n(ID Telegram của bạn: {sender})")
+            if cb:  # a button on a result the owner forwarded: say why nothing happens instead of spinning
+                return {"method": "answerCallbackQuery", "callback_query_id": cb.get("id"), "text": "Đây là bot riêng của người gửi."}
             return {"ok": True}
         # Telegram re-sends an update when it doesn't get an answer in time; take each update id only once.
         key = f"u{update.get('update_id')}"

@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from bot import core, market, store
+from bot import core, market, rich, store
 
 OWNER, STRANGER = 111, 222
 REAL_TG = core.tg  # the fixture below replaces core.tg; one test needs the real one
@@ -33,8 +33,8 @@ def bot(tmp_path, monkeypatch):
         calls.append((method, params, files))
         return {"message_id": len(calls), "file_path": "docs/file.csv"}
 
-    def fake_forecast(model, rows, ts, future_ts, n_paths):
-        b.given = rows
+    def fake_forecast(model, rows, ts, future_ts, n_paths, **sampling):
+        b.given, b.sampling = rows, sampling
         rng = np.random.default_rng(0)
         last = rows[-1][3]
         paths = last * np.exp(np.cumsum(rng.normal(0, 0.01, (n_paths, len(future_ts))), axis=1))
@@ -49,8 +49,13 @@ def bot(tmp_path, monkeypatch):
 
     b = Bot()
     b.ctx, b.calls, b.dir, b.given = ctx, calls, tmp_path, None
-    b.texts = lambda: [p.get("text") or p.get("caption") or "" for m, p, f in calls if m in ("sendMessage", "editMessageText", "sendPhoto")]
-    b.photos = lambda: [p for m, p, f in calls if m == "sendPhoto"]
+    # What the owner reads: every message as plain text, whether it went out rich (as all should) or the old way
+    body = lambda p: (p.get("rich_message") or {}).get("html") or ""
+    said = lambda p: rich.plain(body(p)) if "rich_message" in p else p.get("text") or p.get("caption") or ""
+    b.texts = lambda: [said(p) for m, p, f in calls if m in ("sendRichMessage", "sendMessage", "editMessageText", "sendPhoto")]
+    b.photos = lambda: [{"caption": said(p), "html": body(p), "buttons": rich.labels(body(p))} for m, p, f in calls if f]
+    b.html = lambda: [body(p) for m, p, f in calls if "rich_message" in p]
+    b.plain_calls = lambda: [m for m, p, f in calls if m in ("sendMessage", "sendPhoto") or (m == "editMessageText" and "text" in p)]
     b.csv = csv_text()
 
     class Download:
@@ -165,7 +170,7 @@ def test_csv_forecast_detects_the_timeframe_from_the_file(bot):
     assert result["interval"] == "1h" and result["future"][0] - result["last_t"] == 3600
     saved = store.read_json(store.result_path(bot.dir, result["id"], "json"))
     assert saved["req"]["interval"] == "1h" and store.result_path(bot.dir, result["id"], "png").stat().st_size > 10_000
-    assert [b["text"] for row in photo["reply_markup"]["inline_keyboard"] for b in row] == ["📈 Biểu đồ tương tác"]
+    assert photo["buttons"] == ["📈 Biểu đồ tương tác"] and bot.plain_calls() == []   # a file has no timeframe buttons
 
 
 def test_csv_whose_last_candle_is_still_forming_is_forecast_from_the_one_before(bot):
@@ -242,7 +247,7 @@ def test_long_error_replies_are_clipped_for_telegram(bot):
 
 def test_unexpected_errors_are_reported_to_the_owner(bot, monkeypatch):
     claim(bot)
-    monkeypatch.setattr(core, "parse", lambda text: (_ for _ in ()).throw(RuntimeError("boom")))
+    monkeypatch.setattr(core, "parse", lambda text, defaults=None: (_ for _ in ()).throw(RuntimeError("boom")))
     core.handle_update(bot.ctx, message("btc h4"))
     assert "RuntimeError" in bot.texts()[-1]
 
@@ -338,7 +343,7 @@ def test_tiny_prices_reach_kronos_in_bigger_units_and_come_back_in_their_own(bot
 
 def render_price(caption: str, label: str) -> float:
     line = next(l for l in caption.splitlines() if l.startswith(label))
-    return float(line.split("<b>")[1].split("</b>")[0].replace(",", ""))
+    return float(line.split(":", 1)[1].replace(",", ""))
 
 
 def test_unit_scale_handles_small_volumes_and_leaves_zero_volume_alone():
@@ -370,7 +375,7 @@ def test_paths_below_zero_are_counted_as_zero_not_dropped(bot):
     claim(bot)
 
     def forecast(share):
-        def run(model, rows, ts, future_ts, n_paths):
+        def run(model, rows, ts, future_ts, n_paths, **sampling):
             last = rows[-1][3]
             paths = np.full((n_paths, len(future_ts)), last * 1.01)
             paths[: int(n_paths * share), -1] = -last                     # the model's linear scale went below zero
@@ -390,17 +395,17 @@ def test_paths_below_zero_are_counted_as_zero_not_dropped(bot):
 
 def test_a_forecast_far_beyond_what_the_market_does_is_delivered_with_a_warning_instead_of_a_lean(bot):
     claim(bot)
-    bot.ctx.forecast = lambda model, rows, ts, future_ts, n: {"paths": [[rows[-1][3] * 0.45] * len(future_ts)] * n, "seconds": 0.1, "device": "test"}
+    bot.ctx.forecast = lambda model, rows, ts, future_ts, n, **sampling: {"paths": [[rows[-1][3] * 0.45] * len(future_ts)] * n, "seconds": 0.1, "device": "test"}
     core.handle_update(bot.ctx, document())                               # -55% in six hourly candles of a 1%-a-candle market
     r, cap = bot.ctx.sent[-1], bot.photos()[0]["caption"]
-    assert r["odd"] and r["leans"] == 0 and "⚠️ <b>Dự báo bất thường</b>" in cap and "Nghiêng" not in cap and "-55.00%" in cap
+    assert r["odd"] and r["leans"] == 0 and "⚠️ Dự báo bất thường" in cap and "Nghiêng" not in cap and "-55.00%" in cap
     stored = store.read_json(store.result_path(bot.dir, r["id"], "json"))
     assert stored["odd"] is True and stored["usual_pct"] == pytest.approx(r["usual_pct"])
 
 
 def test_a_broken_sampler_result_is_an_error_not_a_chart(bot):
     claim(bot)
-    bot.ctx.forecast = lambda model, rows, ts, future_ts, n: {"paths": [[float("nan")] * len(future_ts)] * n}
+    bot.ctx.forecast = lambda model, rows, ts, future_ts, n, **sampling: {"paths": [[float("nan")] * len(future_ts)] * n}
     core.handle_update(bot.ctx, document())
     assert bot.photos() == [] and "❌" in bot.texts()[-1]
 
@@ -413,26 +418,26 @@ def test_a_forecast_that_cannot_be_stored_is_still_delivered(bot):
     core.handle_update(bot.ctx, document())
     photo = bot.photos()[0]
     assert "Median" in photo["caption"] and "không có link" in photo["caption"] and "/c/" not in photo["caption"]
-    assert photo.get("reply_markup") is None                              # buttons would point at a result that is not there
+    assert photo["buttons"] == []                                         # buttons would point at a result that is not there
 
 
 def test_an_interrupted_worker_says_so_instead_of_leaving_the_status_message(bot):
     claim(bot)
 
-    def interrupted(*a):
+    def interrupted(*a, **k):
         raise KeyboardInterrupt
 
     bot.ctx.forecast = interrupted
     with pytest.raises(KeyboardInterrupt):
         core.handle_update(bot.ctx, document())
     method, params, _ = bot.calls[-1]
-    assert method == "editMessageText" and "ngắt giữa chừng" in params["text"]
+    assert method == "editMessageText" and "ngắt giữa chừng" in params["rich_message"]["html"]
 
 
 def test_unexpected_errors_are_kept_for_diag_without_the_token(bot, monkeypatch):
     claim(bot)
 
-    def broken(*a):
+    def broken(*a, **k):
         raise RuntimeError(f"POST https://api.telegram.org/bot{bot.ctx.token}/sendPhoto failed")
 
     bot.ctx.forecast = broken
@@ -483,7 +488,7 @@ def test_a_coin_found_under_another_reading_keeps_that_reading_for_its_buttons(b
 
 def test_an_error_outside_a_forecast_is_shown_and_kept_without_the_token(bot, monkeypatch):
     claim(bot)
-    monkeypatch.setattr(core, "parse", lambda text: (_ for _ in ()).throw(RuntimeError(f"GET /bot{bot.ctx.token}/x failed")))
+    monkeypatch.setattr(core, "parse", lambda text, defaults=None: (_ for _ in ()).throw(RuntimeError(f"GET /bot{bot.ctx.token}/x failed")))
     core.handle_update(bot.ctx, message("btc h4"))
     kept = store.read_errors(bot.dir)
     assert "ngoài dự kiến" in bot.texts()[-1] and bot.ctx.token not in "".join(bot.texts())
@@ -492,11 +497,11 @@ def test_an_error_outside_a_forecast_is_shown_and_kept_without_the_token(bot, mo
 
 def test_the_owner_is_answered_before_the_error_is_committed(bot):
     claim(bot)
-    bot.ctx.forecast = lambda *a: (_ for _ in ()).throw(RuntimeError("boom"))
+    bot.ctx.forecast = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
     bot.ctx.commit = lambda: bot.calls.append(("COMMIT", {}, None))
     core.handle_update(bot.ctx, document())
-    assert bot.calls[-1][0] == "COMMIT" and "❌" in bot.calls[-2][1]["text"]
-    bot.ctx.forecast = lambda model, rows, ts, fut, n: {"paths": [[rows[-1][3] * (1 + i / 1000)] * len(fut) for i in range(n)]}
+    assert bot.calls[-1][0] == "COMMIT" and "❌" in bot.calls[-2][1]["rich_message"]["html"]
+    bot.ctx.forecast = lambda model, rows, ts, fut, n, **sampling: {"paths": [[rows[-1][3] * (1 + i / 1000)] * len(fut) for i in range(n)]}
     bot.ctx.commit = failing()
     bot.calls.clear()
     core.handle_update(bot.ctx, document())
@@ -514,7 +519,7 @@ def test_a_rollback_that_fails_too_still_answers_and_raises_the_first_error(bot,
 
 def test_a_sampler_result_with_the_wrong_number_of_candles_is_an_error(bot):
     claim(bot)
-    bot.ctx.forecast = lambda model, rows, ts, fut, n: {"paths": [[rows[-1][3]] * (len(fut) + 1)] * n}
+    bot.ctx.forecast = lambda model, rows, ts, fut, n, **sampling: {"paths": [[rows[-1][3]] * (len(fut) + 1)] * n}
     core.handle_update(bot.ctx, document())
     assert bot.photos() == [] and "kết quả không hợp lệ" in bot.texts()[-1]
 
@@ -542,7 +547,12 @@ def test_the_real_tg_clips_long_text(bot, monkeypatch):
 def test_a_photo_that_cannot_be_sent_is_replaced_by_a_message(bot, monkeypatch):
     claim(bot)
     fake = core.tg
-    monkeypatch.setattr(core, "tg", lambda ctx, method, **kw: {} if method == "sendPhoto" and not fake(ctx, method, **kw) is None else fake(ctx, method, **kw))
+
+    def no_photos(ctx, method, **kw):  # neither the rich message with the chart nor a plain photo gets through
+        out = fake(ctx, method, **kw)
+        return {} if kw.get("files") else out
+
+    monkeypatch.setattr(core, "tg", no_photos)
     core.handle_update(bot.ctx, document())
     assert "không gửi được ảnh" in bot.texts()[-1] and "/c/" in bot.texts()[-1]
 
@@ -573,7 +583,7 @@ def test_web_endpoint_follows_an_owner_reset(tmp_path, monkeypatch):
         before = len(spawned)
         r = client.post("/tg", headers={"x-telegram-bot-api-secret-token": webhook_secret("123456:SECRET")},
                         json={"update_id": n[0], "message": {"chat": {"id": who, "type": "private"}, "from": {"id": who}, "text": text}})
-        return len(spawned) > before, r.json().get("text", "")
+        return len(spawned) > before, rich.plain((r.json().get("rich_message") or {}).get("html", ""))
 
     store.write_json(tmp_path / "state.json", {"owner_id": OWNER})
     assert send("btc", OWNER)[0] and not send("btc", STRANGER)[0]
@@ -583,3 +593,6 @@ def test_web_endpoint_follows_an_owner_reset(tmp_path, monkeypatch):
     assert send("/start", STRANGER)[0]
     store.write_json(tmp_path / "state.json", {"owner_id": STRANGER})      # what the worker does with that /start
     assert send("btc", STRANGER)[0] and not send("btc", OWNER)[0]
+    pressed = client.post("/tg", headers={"x-telegram-bot-api-secret-token": webhook_secret("123456:SECRET")}, json={
+        "update_id": 99, "callback_query": {"id": "q9", "data": "re:abc", "from": {"id": OWNER}, "message": {"chat": {"id": OWNER, "type": "private"}}}}).json()
+    assert pressed["method"] == "answerCallbackQuery" and "bot riêng" in pressed["text"]   # a forwarded result's button, pressed by someone else

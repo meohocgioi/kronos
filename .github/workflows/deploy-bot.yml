@@ -80,3 +80,6 @@ jobs:
         run: modal run -m bot.modal_app::reset_owner
       - name: Say whether the bot has an owner yet (not who)
         run: modal run -m bot.modal_app::owner_status
+      # Sends each kind of message to the owner silently and deletes it at once; prints only what Telegram said.
+      - name: Check that Telegram accepts the bot's rich messages
+        run: modal run -m bot.modal_app::check_rich
