@@ -83,3 +83,6 @@ jobs:
       # Sends each kind of message to the owner silently and deletes it at once; prints only what Telegram said.
       - name: Check that Telegram accepts the bot's rich messages
         run: modal run -m bot.modal_app::check_rich
+      # Says only whether the figures can be read, never the figures: this log is public.
+      - name: Say which of Modal's billing figures /status can read
+        run: modal run -m bot.modal_app::check_billing

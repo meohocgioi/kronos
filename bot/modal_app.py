@@ -25,6 +25,8 @@ from bot import versions
 APP_NAME = "kronos-bot"
 REGION = os.environ.get("KRONOS_REGION", "ap")  # where candles are fetched from: "ap", "eu", or a narrower Modal region
 CORES = 2                                       # physical CPU cores for the worker
+MEMORY = 3072                                   # MiB for the worker
+IDLE, WEB_IDLE = 60, 120                        # seconds a worker / the web endpoint stays up after its last request
 DATA = Path("/data")
 
 app = modal.App(APP_NAME)
@@ -93,13 +95,51 @@ def _forced_owner():
     return int(owner) if owner.isdigit() else None
 
 
-@app.function(image=worker_image, secrets=[secret], volumes={str(DATA): vol}, region=REGION, cpu=CORES, memory=3072,
-              timeout=900, max_containers=3, scaledown_window=60)
-def process(update: dict, base_url: str) -> None:
-    from bot import core
+def _billing() -> dict:
+    """What Modal itself reports for the workspace: this month's cost and, where the plan has it, cost per day.
+
+    {"month": {"metered", "billed", "adjustments"}, "daily": {"YYYY-MM-DD": dollars}} with "month_error" / "daily_error"
+    in place of whatever the account may not read. Daily figures cover the whole workspace, as the free credit does.
+    """
+    from datetime import datetime, timedelta, timezone
+
+    out: dict = {}
+    try:
+        billing = modal.Workspace.from_context().billing
+        s = billing.summary()
+        out["month"] = {"metered": float(s.metered_cost), "billed": float(s.billed_cost),
+                        "adjustments": {k: float(v) for k, v in s.adjustments.items()}}
+    except Exception as e:
+        out["month_error"] = f"{type(e).__name__}: {str(e)[:160]}"
+        return out
+    try:
+        today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+        daily: dict = {}
+        for item in billing.report(start=today - timedelta(days=10), end=today, resolution="d"):  # whole days only: not today
+            day = item.interval_start.strftime("%Y-%m-%d")
+            daily[day] = daily.get(day, 0.0) + float(item.cost)
+        out["daily"] = {(today - timedelta(days=i)).strftime("%Y-%m-%d"): daily.get((today - timedelta(days=i)).strftime("%Y-%m-%d"), 0.0)
+                        for i in range(1, 11)}
+    except Exception as e:
+        out["daily_error"] = f"{type(e).__name__}: {str(e)[:160]}"
+    return out
+
+
+_fresh = [True]  # the first update a container handles also paid for the container's start-up
+
+
+@app.function(image=worker_image, secrets=[secret], volumes={str(DATA): vol}, region=REGION, cpu=CORES, memory=MEMORY,
+              timeout=900, max_containers=3, scaledown_window=IDLE)
+def process(update: dict, base_url: str, received: float = 0.0) -> None:
+    """received: when the web endpoint got the update (epoch seconds); the wait since then, on a new container, is its start-up."""
+    from bot import core, usage
+    started = time.time()
+    boot = min(120.0, max(0.0, started - received)) if received and _fresh[0] else 0.0
+    _fresh[0] = False
     ctx = core.Ctx(token=os.environ["TELEGRAM_TOKEN"].strip(), data_dir=DATA, base_url=base_url.rstrip("/"), forecast=_forecast,
                    info=_describe, warm=_warm, commit=vol.commit, reload=vol.reload, owner=_forced_owner(),
-                   answer_callbacks=False)  # the web endpoint answers button presses in its webhook reply
+                   answer_callbacks=False,  # the web endpoint answers button presses in its webhook reply
+                   cost=usage.prices(CORES, MEMORY, REGION, IDLE, WEB_IDLE), started=started, boot=boot, billing=_billing)
     core.handle_update(ctx, update)
 
 
@@ -216,6 +256,23 @@ def check_rich() -> None:
         print(f"{'⏭' if why == 'skipped' else '❌' if why else '✅'} {what}" + (f": {why}" if why and why != "skipped" else ""))
     if any(why and why != "skipped" for _, why in out):
         raise SystemExit("Telegram refused a rich message. The bot still answers (it falls back to plain messages), but this must be fixed.")
+
+
+@app.function(image=worker_image, region=REGION, timeout=120)
+def billing_access() -> dict:
+    """Which of Modal's billing figures a worker may read. Words only, never amounts: the deploy log is public."""
+    b = _billing()
+    return {"this month's total": b.get("month_error") or "available", "cost per day": b.get("daily_error") or ("available" if "daily" in b else "not tried")}
+
+
+@app.local_entrypoint()
+def check_billing() -> None:
+    """`modal run -m bot.modal_app::check_billing`: say what /status can show from Modal itself (the rest is estimated)."""
+    here = _billing()
+    there = billing_access.remote()
+    print("With the deploy token: this month's total " + (here.get("month_error") or "available")
+          + "; cost per day " + (here.get("daily_error") or ("available" if "daily" in here else "not tried")))
+    print("Inside a worker: " + "; ".join(f"{k} {v}" for k, v in there.items()))
 
 
 @app.function(image=web_image, secrets=[secret], volumes={str(DATA): vol}, timeout=120)
@@ -342,7 +399,7 @@ def web_app():
         if not fresh:
             return {"ok": True}
         try:
-            await process.spawn.aio(update, base(request))  # answer Telegram at once; the work continues in the background
+            await process.spawn.aio(update, base(request), time.time())  # answer Telegram at once; the work continues in the background
         except Exception:
             try:
                 await seen.pop.aio(key)  # let Telegram's retry through
@@ -372,7 +429,7 @@ def web_app():
     return api
 
 
-@app.function(image=web_image, secrets=[secret], volumes={str(DATA): vol}, scaledown_window=120, max_containers=2)
+@app.function(image=web_image, secrets=[secret], volumes={str(DATA): vol}, scaledown_window=WEB_IDLE, max_containers=2)
 @modal.concurrent(max_inputs=30)
 @modal.asgi_app()
 def web():

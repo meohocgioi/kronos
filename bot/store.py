@@ -64,3 +64,39 @@ def write_bytes(path: Path, data: bytes) -> None:
 
 def write_json(path: Path, obj) -> None:
     write_bytes(path, json.dumps(obj).encode())
+
+
+# ---------------------------------------------------------------- usage records (one small file per handled message)
+
+def add_usage(data_dir: Path, event: dict) -> None:
+    """A file of its own per record: two workers finishing at once never overwrite each other's."""
+    t0 = float(event["t0"])
+    day = time.strftime("%Y%m%d", time.gmtime(t0))
+    write_json(Path(data_dir) / "usage" / day / f"{int(t0 * 1000)}-{os.urandom(3).hex()}.json", event)
+
+
+def read_usage(data_dir: Path, since: float) -> list:
+    """All records of the UTC days from `since` on."""
+    first = time.strftime("%Y%m%d", time.gmtime(since))
+    out = []
+    root = Path(data_dir) / "usage"
+    for folder in sorted(root.iterdir()) if root.is_dir() else []:
+        if folder.is_dir() and folder.name >= first:
+            for f in folder.glob("*.json"):
+                e = read_json(f)
+                if isinstance(e, dict):
+                    out.append(e)
+    return out
+
+
+def stored_results(data_dir: Path, since: float) -> list:
+    """When each stored forecast was made and how long its sampling took: [{"at": epoch, "seconds": s}]."""
+    out = []
+    root = Path(data_dir) / "results"
+    for f in root.glob("*.json") if root.is_dir() else []:
+        if f.name.startswith("selfcheck") or f.stat().st_mtime < since:
+            continue
+        r = read_json(f)
+        if isinstance(r, dict):
+            out.append({"at": f.stat().st_mtime, "seconds": float(r.get("seconds") or 0)})
+    return out

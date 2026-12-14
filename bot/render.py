@@ -8,7 +8,7 @@ import math
 import numpy as np
 import pandas as pd
 
-from . import rich
+from . import rich, usage
 from .parse import TF_LABEL
 
 SHOW_PATHS = 40
@@ -197,7 +197,8 @@ def rich_result(r: dict, url: str | None, interval_s: int, buttons: str = "", ph
     out.append(buttons)
     hist = f" · {r['history']} nến lịch sử" if r.get("history") else ""
     extra = f" · {sampling_note(r)}" if sampling_note(r) else ""
-    out.append(f"<footer>{esc(r['model'])} · {r['paths_n']} paths{hist}{esc(extra)} · {r['seconds']:.0f}s · {DISCLAIMER}</footer>")
+    cost = f" · chi phí ≈ {usage.money(r['cost'])}" if r.get("cost") else ""
+    out.append(f"<footer>{esc(r['model'])} · {r['paths_n']} paths{hist}{esc(extra)} · {r['seconds']:.0f}s{cost} · {DISCLAIMER}</footer>")
     return "".join(out)
 
 

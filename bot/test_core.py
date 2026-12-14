@@ -573,7 +573,7 @@ def test_web_endpoint_follows_an_owner_reset(tmp_path, monkeypatch):
     monkeypatch.setattr(M, "DATA", tmp_path)
     monkeypatch.setattr(M, "vol", type("V", (), {"reload": lambda self: None})())
     monkeypatch.setattr(M, "seen", type("S", (), {"put": Aio(lambda k, v, skip_if_exists=False: True), "pop": Aio(lambda k: None)}))
-    monkeypatch.setattr(M, "process", type("P", (), {"spawn": Aio(lambda u, b: spawned.append(u))}))
+    monkeypatch.setattr(M, "process", type("P", (), {"spawn": Aio(lambda u, b, received: spawned.append(u))}))
     monkeypatch.setattr(M.time, "monotonic", lambda: clock[0])
     client = testclient.TestClient(M.web_app())
     n = [0]

@@ -173,6 +173,21 @@ as in upstream Kronos, top-p is ignored while top-k is on. A result made with no
 footer and on its chart page. The numbers under "How far to trust a result" were measured with the defaults.
 Settings are kept in the bot's state file next to the owner (`bot/settings.py`).
 
+### Cost (`/status` and the footer of a result)
+
+Each result's footer says what it cost ("chi phí ≈ $0.0042"), and `/status` shows this month's free credit, what
+is left of it, and a table of the last ten days (UTC): results per day and spend per day.
+
+Modal bills a container for every second it exists. So a message costs (the worker's start-up + the work + the
+60 seconds the worker then stays up waiting for the next message) x the worker's price per second, plus a little
+for the web endpoint. `bot/usage.py` holds Modal's public prices (2 cores and 3 GiB in a broad region: about
+$0.136 an hour) and does that sum; the bot writes one small record per message it handles (`usage/` on the
+volume). Those figures are estimates. Where the Modal plan lets the bot read the account's own figures
+(`Workspace.billing.summary()` for the month, `.report()` per day), `/status` shows those instead and marks only
+the remaining estimates with ≈. The deploy workflow says which of the two the account allows. Days before the
+bot kept records are estimated from the stored results. Deploys themselves (tests on Modal, image builds) are
+not in the estimate.
+
 ### Rich messages
 
 Every message the bot sends is a Telegram rich message (`sendRichMessage`, Bot API 10.x): the result is one message

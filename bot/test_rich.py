@@ -308,8 +308,8 @@ def test_selftest_reports_what_telegram_refused_and_cleans_up(bot, monkeypatch):
     img = render.png(r, 14400)
     bot.ctx.strict = True
     out = core.rich_selftest(bot.ctx, OWNER, r, img, 14400)
-    assert [why for _, why in out] == [""] * 6 and len(out) == 6
-    assert sum(m == "deleteMessage" for m, p, f in bot.calls) == 5 and bot.plain_calls() == []
+    assert [why for _, why in out] == [""] * 7 and len(out) == 7
+    assert sum(m == "deleteMessage" for m, p, f in bot.calls) == 6 and bot.plain_calls() == []
     assert all(p.get("disable_notification") for m, p, f in bot.calls if m == "sendRichMessage")
     fake = core.tg
 

@@ -20,7 +20,7 @@ from typing import Callable
 import numpy as np
 import requests
 
-from . import market, render, rich, store
+from . import market, render, rich, store, usage
 from . import settings as cfg
 from .parse import DEFAULT_STEPS, INTERVALS, MAX_PATHS, MAX_STEPS, MAX_WORK, TF_LABEL, ParseError, Req, parse
 
@@ -65,8 +65,9 @@ def help_html(s: dict, note: str | None = None) -> str:
            "".join(f"<blockquote>{rich.esc(c)}</blockquote>" for c in CAVEAT),
            rich.row([rich.button("▶️ BTC H4", data="ex:btc h4"), rich.button("▶️ ETH D1", data="ex:eth d1"),
                      rich.button("▶️ HPG D1", data="ex:HOSE:HPG d1")]),
-           rich.row([rich.button("⚙️ Cài đặt", data="cmd:setting"), rich.button("🔧 Kiểm tra máy chủ", data="cmd:diag")]),
-           "<footer>/help — hướng dẫn · /setting — thông số Kronos · /diag — kiểm tra máy chủ và kết nối tới các sàn</footer>"]
+           rich.row([rich.button("⚙️ Cài đặt", data="cmd:setting"), rich.button("📊 Chi phí", data="cmd:status"),
+                     rich.button("🔧 Kiểm tra", data="cmd:diag")]),
+           "<footer>/help — hướng dẫn · /setting — thông số Kronos · /status — credit và chi phí · /diag — kiểm tra máy chủ và kết nối tới các sàn</footer>"]
     return "".join(out)
 
 
@@ -88,6 +89,10 @@ class Ctx:
     refused: list = field(default_factory=list)     # (method, Telegram's reason) for every call that failed
     strict: bool = False                            # True: a refused rich message is not sent again as plain text
     rich_failed: bool = False                       # a refusal was already noted for /diag during this update
+    cost: dict | None = None                        # usage.prices(...) of the server this runs on; None: costs are not tracked
+    started: float = 0.0                            # when the worker began this update (epoch seconds)
+    boot: float = 0.0                               # seconds the worker took to start for this update (0 if it was running)
+    billing: Callable[[], dict] | None = None       # the hosting account's own figures, for /status
 
 
 def scrub(ctx: Ctx, text: str) -> str:
@@ -264,6 +269,7 @@ def infer_interval(ts) -> str | None:
 
 
 def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
+    t_run = time.time()
     status = say(ctx, chat_id, f"⏳ {describe(req)}\nĐang lấy dữ liệu…")
     mid = status.get("message_id")
 
@@ -345,6 +351,8 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
             raise market.DataError("Kronos cho giá âm ở hơn nửa số đường giá: mã này đã rơi quá sâu trong các nến gần đây, "
                                    "ngoài thang đo mà model dùng được. Bạn thử khung nến nhỏ hơn nhé.")
         r["history"] = out.get("history", len(rows))
+        if ctx.cost:  # start-up + everything up to here + two seconds to send + the wait before the worker shuts down
+            r["cost"] = round(usage.one(ctx.cost, time.time() - (ctx.started or t_run) + 2, ctx.boot), 5)
         img = render.png(r, iv)
         url = f"{ctx.base_url}/c/{rid}"
         unsaved = None
@@ -450,6 +458,76 @@ def diag(ctx: Ctx, chat_id: int, owner: int | None = None) -> None:
     send(ctx, chat_id, diag_html(lines, errors))
 
 
+# ---------------------------------------------------------------- /status: credit and cost
+
+DAYS = 10
+
+
+def status_html(cost: dict, events: list[dict], modal: dict, now: float) -> str:
+    """events: usage.priced(...) records. modal: what the hosting account itself reports (see modal_app._billing)."""
+    money, esc = usage.money, rich.esc
+    month = modal.get("month") or {}
+    daily = modal.get("daily")                      # {"YYYY-MM-DD": dollars} from Modal, or None when the plan has no report
+    credit = usage.MONTHLY_CREDIT
+    est_month = usage.month_total(events, now)
+    used = month.get("metered", est_month)
+    mm, yyyy = time.strftime("%m", time.gmtime(now)), int(time.strftime("%Y", time.gmtime(now)))
+    renew = f"01/{int(mm) % 12 + 1:02d}/{yyyy + (mm == '12')}"
+    src = "số của Modal" if month else "bot ước tính"
+    top = [("Credit miễn phí mỗi tháng", f"<b>{money(credit)}</b>"),
+           (f"Đã dùng tháng {mm} ({src})", f"<b>{money(used)}</b>"),
+           ("Credit còn lại", f"<b>{money(max(0.0, credit - used))}</b>"),
+           ("Phải trả thêm tháng này", f"<b>{money(month['billed'] if month else max(0.0, used - credit))}</b>"),
+           ("Credit làm mới", renew)]
+    rows, total_n, total_usd = [], 0, 0.0
+    for d in usage.by_day(events, DAYS, now):
+        real = daily.get(d["day"]) if daily is not None else None
+        usd = d["usd"] if real is None else real
+        mark = "" if real is not None else "≈ "
+        total_n, total_usd = total_n + d["n"], total_usd + usd
+        rows.append((f"{d['day'][8:]}/{d['day'][5:7]}", str(d["n"]), f"{mark}{money(usd)}" if usd or d["n"] else "–"))
+    rows.append(("<b>Tổng</b>", f"<b>{total_n}</b>", f"<b>{money(total_usd)}</b>"))
+    out = ["<h3>📊 Credit và chi phí</h3>", rich.table(top),
+           f"<h4>{DAYS} ngày gần nhất (ngày tính theo giờ UTC)</h4>", rich.table(rows, head=("Ngày", "Số kết quả", "Chi tiêu"))]
+    if total_n:
+        out.append(f"<p>Trung bình mỗi kết quả trong {DAYS} ngày: <b>{money(total_usd / total_n)}</b></p>")
+    notes = [f"Modal tính tiền theo giây máy bật: máy chạy dự báo giá {cost['worker'] * 3600:.3f} $/giờ và còn bật thêm {cost['idle']:.0f} giây "
+             "sau mỗi tin nhắn để chờ lệnh tiếp theo. Chi tiêu của một ngày gồm cả các lệnh không ra kết quả (/help, /setting, /status…)."]
+    if not month:
+        notes.append("Gói Modal hiện tại không cho bot đọc số dư thật" + (f" ({esc(modal['month_error'])})" if modal.get("month_error") else "")
+                     + ", nên mọi con số là bot tự ước tính từ thời gian máy chạy và bảng giá công khai của Modal. Số chính xác xem tại "
+                     "modal.com → Settings → Usage & Billing. Ước tính không gồm chi phí mỗi lần cập nhật bot.")
+    elif daily is None:
+        notes.append("Tổng của tháng là số của Modal; chi tiêu từng ngày (≈) là bot ước tính vì gói Modal hiện tại không có báo cáo theo ngày.")
+    else:
+        notes.append("Số có dấu ≈ là bot ước tính (ngày hôm nay chưa có trong báo cáo của Modal); các số còn lại là của Modal, tính cho cả tài khoản.")
+    if any(e.get("guess") for e in events):
+        notes.append("Những ngày trước khi bot bắt đầu ghi chi phí được ước tính lại từ các kết quả đã lưu.")
+    out.append("".join(f"<blockquote>{n}</blockquote>" for n in notes))
+    out.append(rich.row([rich.button("🔄 Cập nhật", data="cmd:status"), rich.button("⚙️ Cài đặt", data="cmd:setting"),
+                         rich.button("❓ Hướng dẫn", data="cmd:help")]))
+    return "".join(out)
+
+
+def status(ctx: Ctx, chat_id: int, edit: int | None = None) -> None:
+    """/status: this month's credit and the last ten days, a row per day."""
+    if not ctx.cost:
+        say(ctx, chat_id, "Máy chủ này không theo dõi chi phí.")
+        return
+    now = time.time()
+    since = now - 86400 * 45
+    recorded = store.read_usage(ctx.data_dir, since)
+    first = min((e["t0"] for e in recorded if isinstance(e.get("t0"), (int, float))), default=now)
+    events = usage.priced(usage.from_results(store.stored_results(ctx.data_dir, since), first) + recorded, ctx.cost, now)
+    modal: dict = {}
+    if ctx.billing:
+        try:
+            modal = ctx.billing() or {}
+        except Exception as e:
+            modal = {"month_error": type(e).__name__}
+    send(ctx, chat_id, status_html(ctx.cost, events, modal, now), edit=edit)
+
+
 # ---------------------------------------------------------------- settings
 
 RESET_WORDS = ("reset", "default", "macdinh", "mặcđịnh", "mặc định", "mac dinh")
@@ -509,6 +587,20 @@ def setting_button(ctx: Ctx, chat_id: int, state: dict, rest: str, mid: int | No
 # ---------------------------------------------------------------- updates
 
 def handle_update(ctx: Ctx, update: dict) -> None:
+    """Handle one update, then note what it used (when costs are tracked)."""
+    t0 = ctx.started or time.time()
+    try:
+        _handle(ctx, update)
+    finally:
+        if ctx.cost:
+            try:
+                store.add_usage(ctx.data_dir, {"t0": t0, "t1": time.time(), "boot": round(ctx.boot, 1), "n": len(ctx.sent), "w": ctx.cost})
+                ctx.commit()
+            except Exception:  # a record that cannot be written must not cost the owner their answer
+                traceback.print_exc()
+
+
+def _handle(ctx: Ctx, update: dict) -> None:
     cb = update.get("callback_query")
     msg = update.get("message") or (cb or {}).get("message") or {}
     user = (cb or update.get("message") or {}).get("from") or {}
@@ -580,6 +672,8 @@ def _route(ctx: Ctx, update: dict, chat_id: int, text: str, owner: int | None = 
                 setting_command(ctx, chat_id, state, "/setting")
             elif rest == "diag":
                 diag(ctx, chat_id, owner)
+            elif rest == "status":
+                status(ctx, chat_id, (cb.get("message") or {}).get("message_id"))
             else:
                 send(ctx, chat_id, help_html(cfg.load(state)), detect=True)
             return
@@ -640,6 +734,8 @@ def _route(ctx: Ctx, update: dict, chat_id: int, text: str, owner: int | None = 
         send(ctx, chat_id, help_html(cfg.load(state)), detect=True)
     elif cmd == "/diag":
         diag(ctx, chat_id, owner)
+    elif cmd in ("/status", "/cost", "/chiphi"):
+        status(ctx, chat_id)
     elif cmd in ("/setting", "/settings", "/set", "/caidat"):
         setting_command(ctx, chat_id, state, text)
     elif cmd.startswith("/") and cmd not in ("/f", "/forecast"):
@@ -664,6 +760,9 @@ def rich_selftest(ctx: Ctx, chat_id: int, r: dict, img: bytes, interval_s: int) 
         ("cài đặt (/setting)", lambda: send(ctx, chat_id, cfg.view(s, "Kiểm tra"), detect=True, quiet=True)),
         ("kiểm tra máy chủ (/diag)", lambda: send(ctx, chat_id, diag_html(["✅ Dòng kiểm tra: 500 paths × 6 nến trong 3.0 giây", "IP ra ngoài: 203.0.113.7"],
                                                                       [{"at": "01/01 00:00 UTC", "what": "ví dụ", "error": "ValueError: ví dụ"}]), quiet=True)),
+        ("credit và chi phí (/status)", lambda: send(ctx, chat_id, status_html(
+            usage.prices(2, 3072, "ap", 60, 120), usage.priced([{"t0": time.time() - 90, "t1": time.time() - 80, "n": 1}], usage.prices(2, 3072, "ap", 60, 120)),
+            {"month_error": "ví dụ"}, time.time()), quiet=True)),
         ("kết quả kèm ảnh và nút bấm", lambda: send(ctx, chat_id, render.rich_result(r, "https://example.com/c/selfcheck", interval_s,
                                                                                 buttons("selfcheck", req, "https://example.com/c/selfcheck")),
                                                     photo=img, quiet=True)),

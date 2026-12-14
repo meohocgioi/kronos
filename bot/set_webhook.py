@@ -35,6 +35,7 @@ call("getMe")  # fails here, with Telegram's own message, if the token is wrong
 call("setWebhook", url=f"{url}/tg", secret_token=webhook_secret(token), allowed_updates=["message", "callback_query"])
 call("setMyCommands", commands=[{"command": "help", "description": "Cách dùng và ví dụ"},
                                 {"command": "setting", "description": "Thông số Kronos: model, paths, số nến, T, top-p…"},
+                                {"command": "status", "description": "Credit còn lại và chi phí 10 ngày gần nhất"},
                                 {"command": "diag", "description": "Kiểm tra máy chủ và kết nối tới các sàn"}])
 
 # The endpoint must accept Telegram's secret and refuse everyone else; otherwise the bot would silently never answer.
