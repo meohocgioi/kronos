@@ -188,6 +188,19 @@ the remaining estimates with ≈. The deploy workflow says which of the two the 
 bot kept records are estimated from the stored results. Deploys themselves (tests on Modal, image builds) are
 not in the estimate.
 
+### Versions (`/status`)
+
+`/status` ends with a table of what is running and when it last changed:
+
+- **Bot**: redeployed automatically on every push to `main` that touches `bot/`, after the tests pass. The table
+  shows a running number (the count of commits), the commit, and the date of the deploy.
+- **Kronos code**: NOT followed automatically. `bot/versions.py` pins one commit of `shiyu-coder/Kronos`, because
+  `bot/fast.py` is verified against exactly that code. `/status` asks GitHub whether upstream has newer commits and
+  says how many. To move to a newer commit, change `KRONOS_COMMIT` and push: the workflow reruns the
+  sampler-against-reference check on the new code and deploys only if it passes.
+- **Model weights**: copied from Hugging Face into the image when the image is built, so they change only when the
+  image is rebuilt. `/status` compares them with what Hugging Face serves now.
+
 ### Rich messages
 
 Every message the bot sends is a Telegram rich message (`sendRichMessage`, Bot API 10.x): the result is one message

@@ -44,6 +44,8 @@ jobs:
             exit 1
           fi
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the whole history: the bot's version number is its count of commits
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -65,6 +67,8 @@ jobs:
         run: |
           token="$(printf %s "$TELEGRAM_TOKEN" | tr -d '[:space:]')"  # a pasted token may carry a stray space or newline
           args=(TELEGRAM_TOKEN="$token")
+          # What /status shows as the bot's version: a running number, the commit, and when this deploy happened
+          args+=(BOT_VERSION="$(git rev-list --count HEAD -- bot .github/workflows/deploy-bot.yml)" BOT_COMMIT="$GITHUB_SHA" BOT_DEPLOYED="$(date -u +%Y-%m-%dT%H:%M:%SZ)")
           if [ -n "$KRONOS_OWNER_ID" ]; then args+=(OWNER_ID="$(printf %s "$KRONOS_OWNER_ID" | tr -d '[:space:]')"); fi
           modal secret create kronos-bot "${args[@]}" --force
       - name: Check the worker on Modal (sampler vs reference, exchanges, one forecast)

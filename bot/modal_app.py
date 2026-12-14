@@ -125,6 +125,11 @@ def _billing() -> dict:
     return out
 
 
+def _versions() -> list:
+    from bot import upstream
+    return upstream.rows()
+
+
 _fresh = [True]  # the first update a container handles also paid for the container's start-up
 
 
@@ -139,7 +144,8 @@ def process(update: dict, base_url: str, received: float = 0.0) -> None:
     ctx = core.Ctx(token=os.environ["TELEGRAM_TOKEN"].strip(), data_dir=DATA, base_url=base_url.rstrip("/"), forecast=_forecast,
                    info=_describe, warm=_warm, commit=vol.commit, reload=vol.reload, owner=_forced_owner(),
                    answer_callbacks=False,  # the web endpoint answers button presses in its webhook reply
-                   cost=usage.prices(CORES, MEMORY, REGION, IDLE, WEB_IDLE), started=started, boot=boot, billing=_billing)
+                   cost=usage.prices(CORES, MEMORY, REGION, IDLE, WEB_IDLE), started=started, boot=boot, billing=_billing,
+                   versions=_versions)
     core.handle_update(ctx, update)
 
 

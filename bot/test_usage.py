@@ -127,3 +127,62 @@ def test_status_command_reads_records_and_older_results(paid):
     paid.ctx.billing = lambda: (_ for _ in ()).throw(RuntimeError("down"))
     core.handle_update(paid.ctx, button("cmd:status"))
     assert "bot ước tính" in paid.texts()[-1] and "RuntimeError" in paid.texts()[-1]
+
+
+# ---------------------------------------------------------------- versions in /status
+
+class Reply:
+    def __init__(self, body, code=200): self.body, self.status_code = body, code
+    def json(self): return self.body
+
+
+def test_versions_table_says_what_runs_and_whether_newer_exists(monkeypatch, tmp_path):
+    from bot import upstream, versions
+
+    monkeypatch.setenv("BOT_VERSION", "14")
+    monkeypatch.setenv("BOT_COMMIT", "45fb17b9aa00")
+    monkeypatch.setenv("BOT_DEPLOYED", "2026-12-14T05:19:37Z")
+    assert upstream.bot_row()["version"] == "bản 14 · 45fb17b" and upstream.bot_row()["updated"] == "14/12/2026"
+    for repo in upstream.WEIGHTS:
+        ref = tmp_path / "hub" / ("models--" + repo.replace("/", "--")) / "refs" / "main"
+        ref.parent.mkdir(parents=True)
+        ref.write_text("aaa" if repo.endswith("small") else "same")
+    asked = []
+
+    def get(url, **kw):
+        asked.append(url)
+        if "api.github.com" in url:
+            return Reply({"ahead_by": 2, "base_commit": {"commit": {"committer": {"date": "2026-04-13T08:00:00Z"}}},
+                          "commits": [{"commit": {"committer": {"date": "2026-11-01T00:00:00Z"}}}, {"commit": {"committer": {"date": "2026-12-01T00:00:00Z"}}}]})
+        return Reply({"sha": "same", "lastModified": "2025-09-09T14:10:26.000Z"})
+
+    monkeypatch.setattr(upstream.requests, "get", get)
+    k = upstream.kronos_row()
+    assert k["version"] == versions.KRONOS_COMMIT[:7] and k["updated"] == "13/04/2026" and "2 thay đổi mới hơn (gần nhất 01/12/2026)" in k["state"]
+    assert asked[0].endswith(f"/repos/shiyu-coder/Kronos/compare/{versions.KRONOS_COMMIT}...master")
+    w = upstream.weights_row(str(tmp_path))
+    assert w["state"] == "Hugging Face có bản mới hơn cho: Kronos-small. Bot giữ bản đã kiểm chứng." and w["updated"] == ""
+    (tmp_path / "hub" / "models--NeoQuasar--Kronos-small" / "refs" / "main").write_text("same")
+    w = upstream.weights_row(str(tmp_path))
+    assert w["state"] == "Đang là bản mới nhất trên Hugging Face." and w["updated"] == "09/09/2025"
+
+    monkeypatch.setattr(upstream.requests, "get", lambda url, **kw: Reply({"ahead_by": 0, "base_commit": {"commit": {"committer": {"date": "2026-04-13T08:00:00Z"}}}, "commits": []}))
+    assert upstream.kronos_row()["state"] == "Đang là bản mới nhất của Kronos gốc."
+    monkeypatch.setattr(upstream.requests, "get", lambda url, **kw: Reply({"message": "rate limit"}, 403))
+    assert upstream.kronos_row()["state"] == upstream.UNKNOWN and upstream.kronos_row()["updated"] == ""
+    monkeypatch.setattr(upstream.requests, "get", lambda url, **kw: (_ for _ in ()).throw(OSError("offline")))
+    assert upstream.kronos_row()["state"] == upstream.UNKNOWN and upstream.weights_row(str(tmp_path))["state"] == upstream.UNKNOWN
+    assert len(upstream.rows()) == 3
+
+
+def test_status_shows_the_versions_table(paid):
+    rows = [{"name": "Bot", "version": "bản 14 · 45fb17b", "updated": "14/12/2026", "state": "Tự cập nhật <khi> có thay đổi."},
+            {"name": "Kronos (mã nguồn)", "version": "67b630e", "updated": "", "state": "Đang là bản mới nhất của Kronos gốc."}]
+    paid.ctx.versions = lambda: rows
+    core.handle_update(paid.ctx, message("/status"))
+    text = rich.plain(check(paid.html()[-1]) and paid.html()[-1])
+    assert "Phiên bản\nThành phần: Phiên bản: Cập nhật lần cuối\nBot: bản 14 · 45fb17b: 14/12/2026\nKronos (mã nguồn): 67b630e: –" in text
+    assert "• Bot: Tự cập nhật <khi> có thay đổi." in text
+    paid.ctx.versions = lambda: (_ for _ in ()).throw(RuntimeError("x"))
+    core.handle_update(paid.ctx, message("/status"))
+    assert "Credit và chi phí" in paid.texts()[-1] and "Phiên bản" not in paid.texts()[-1]

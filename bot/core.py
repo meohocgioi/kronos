@@ -93,6 +93,7 @@ class Ctx:
     started: float = 0.0                            # when the worker began this update (epoch seconds)
     boot: float = 0.0                               # seconds the worker took to start for this update (0 if it was running)
     billing: Callable[[], dict] | None = None       # the hosting account's own figures, for /status
+    versions: Callable[[], list] | None = None      # upstream.rows(): what runs here and whether newer exists, for /status
 
 
 def scrub(ctx: Ctx, text: str) -> str:
@@ -463,7 +464,17 @@ def diag(ctx: Ctx, chat_id: int, owner: int | None = None) -> None:
 DAYS = 10
 
 
-def status_html(cost: dict, events: list[dict], modal: dict, now: float) -> str:
+def versions_html(rows: list[dict]) -> str:
+    """The versions table of /status. rows: [{"name", "version", "updated": dd/mm/yyyy or "", "state"}]."""
+    if not rows:
+        return ""
+    esc = rich.esc
+    return ("<h4>Phiên bản</h4>"
+            + rich.table([(esc(r["name"]), esc(r["version"]), esc(r.get("updated") or "–")) for r in rows], head=("Thành phần", "Phiên bản", "Cập nhật lần cuối"))
+            + rich.ul([f"<b>{esc(r['name'])}:</b> {esc(r['state'])}" for r in rows if r.get("state")]))
+
+
+def status_html(cost: dict, events: list[dict], modal: dict, now: float, versions: list[dict] | None = None) -> str:
     """events: usage.priced(...) records. modal: what the hosting account itself reports (see modal_app._billing)."""
     money, esc = usage.money, rich.esc
     month = modal.get("month") or {}
@@ -507,6 +518,7 @@ def status_html(cost: dict, events: list[dict], modal: dict, now: float) -> str:
     if any(e.get("guess") for e in events):
         notes.append("Những ngày trước khi bot bắt đầu ghi chi phí được ước tính lại từ các kết quả đã lưu.")
     out.append("".join(f"<blockquote>{n}</blockquote>" for n in notes))
+    out.append(versions_html(versions or []))
     out.append(rich.row([rich.button("🔄 Cập nhật", data="cmd:status"), rich.button("⚙️ Cài đặt", data="cmd:setting"),
                          rich.button("❓ Hướng dẫn", data="cmd:help")]))
     return "".join(out)
@@ -528,7 +540,13 @@ def status(ctx: Ctx, chat_id: int, edit: int | None = None) -> None:
             modal = ctx.billing() or {}
         except Exception as e:
             modal = {"month_error": type(e).__name__}
-    send(ctx, chat_id, status_html(ctx.cost, events, modal, now), edit=edit)
+    rows: list = []
+    if ctx.versions:
+        try:
+            rows = ctx.versions() or []
+        except Exception:
+            traceback.print_exc()
+    send(ctx, chat_id, status_html(ctx.cost, events, modal, now, rows), edit=edit)
 
 
 # ---------------------------------------------------------------- settings
@@ -765,7 +783,8 @@ def rich_selftest(ctx: Ctx, chat_id: int, r: dict, img: bytes, interval_s: int) 
                                                                       [{"at": "01/01 00:00 UTC", "what": "ví dụ", "error": "ValueError: ví dụ"}]), quiet=True)),
         ("credit và chi phí (/status)", lambda: send(ctx, chat_id, status_html(
             usage.prices(2, 3072, "ap", 60, 120), usage.priced([{"t0": time.time() - 90, "t1": time.time() - 80, "n": 1}], usage.prices(2, 3072, "ap", 60, 120)),
-            {"month_error": "ví dụ"}, time.time()), quiet=True)),
+            {"month_error": "ví dụ"}, time.time(), [{"name": "Bot", "version": "bản 1 · abc1234", "updated": "01/01/2026", "state": "Ví dụ."},
+                                                    {"name": "Kronos (mã nguồn)", "version": "abc1234", "updated": "", "state": "Ví dụ."}]), quiet=True)),
         ("kết quả kèm ảnh và nút bấm", lambda: send(ctx, chat_id, render.rich_result(r, "https://example.com/c/selfcheck", interval_s,
                                                                                 buttons("selfcheck", req, "https://example.com/c/selfcheck")),
                                                     photo=img, quiet=True)),
