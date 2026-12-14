@@ -479,8 +479,11 @@ def status_html(cost: dict, events: list[dict], modal: dict, now: float) -> str:
            ("Credit còn lại", f"<b>{money(max(0.0, credit - used))}</b>"),
            ("Phải trả thêm tháng này", f"<b>{money(month['billed'] if month else max(0.0, used - credit))}</b>"),
            ("Credit làm mới", renew)]
+    days = usage.by_day(events, DAYS, now)
+    if daily is not None and not any(daily.values()) and any(d["usd"] for d in days[1:]):
+        daily = None  # a report with nothing in it for days the bot did work on: not a real answer, keep the estimates
     rows, total_n, total_usd = [], 0, 0.0
-    for d in usage.by_day(events, DAYS, now):
+    for d in days:
         real = daily.get(d["day"]) if daily is not None else None
         usd = d["usd"] if real is None else real
         mark = "" if real is not None else "≈ "

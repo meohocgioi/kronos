@@ -105,6 +105,8 @@ def test_status_prefers_modals_own_figures():
     text = rich.plain(check(body) and body)
     assert "Đã dùng tháng 12 (số của Modal): $31.50" in text and "Credit còn lại: $0.00" in text and "Phải trả thêm tháng này: $1.50" in text
     assert "13/12: 0: $0.25" in text and "12/12: 2: $0.25" in text and f"14/12: 1: ≈ {usage.money(events()[1]['usd'])}" in text
+    empty = rich.plain(core.status_html(COST, events(), {"month": {"metered": 0.4, "billed": 0.0, "adjustments": {}}, "daily": dict.fromkeys(daily, 0.0)}, NOW))
+    assert "12/12: 2: ≈" in empty and "không có báo cáo theo ngày" in empty   # an empty report is not taken for "nothing was spent"
     only_month = rich.plain(core.status_html(COST, events(), {"month": {"metered": 0.4, "billed": 0.0, "adjustments": {}}, "daily_error": "x"}, NOW))
     assert "Đã dùng tháng 12 (số của Modal): $0.40" in only_month and "Credit còn lại: $29.60" in only_month and "12/12: 2: ≈" in only_month
 
