@@ -21,6 +21,7 @@ import numpy as np
 import requests
 
 from . import market, render, rich, store, usage
+from . import watch as watchlib
 from . import settings as cfg
 from .parse import DEFAULT_STEPS, INTERVALS, MAX_PATHS, MAX_STEPS, MAX_WORK, TF_LABEL, ParseError, Req, parse
 
@@ -61,13 +62,17 @@ def help_html(s: dict, note: str | None = None) -> str:
                ("Thị trường", f"{code('perp')} hoặc {code('spot')}"),
                ("File CSV", "gửi file là bot tự nhận khung nến; chú thích tuỳ chọn, ví dụ " + code("300 base")),
            ]),
+           "<h4>Theo dõi tự động</h4>",
+           f"<p>{code('/watch btc h4')} — bot tự chạy dự báo mỗi khi một nến H4 của BTC đóng. {code('/watch')} xem danh sách, "
+           f"{code('/unwatch btc h4')} để dừng.</p>",
            "<h4>Lưu ý</h4>",
            "".join(f"<blockquote>{rich.esc(c)}</blockquote>" for c in CAVEAT),
            rich.row([rich.button("▶️ BTC H4", data="ex:btc h4"), rich.button("▶️ ETH D1", data="ex:eth d1"),
                      rich.button("▶️ HPG D1", data="ex:HOSE:HPG d1")]),
-           rich.row([rich.button("⚙️ Cài đặt", data="cmd:setting"), rich.button("📊 Chi phí", data="cmd:status"),
-                     rich.button("🔧 Kiểm tra", data="cmd:diag")]),
-           "<footer>/help — hướng dẫn · /setting — thông số Kronos · /status — credit và chi phí · /diag — kiểm tra máy chủ và kết nối tới các sàn</footer>"]
+           rich.row([rich.button("🔔 Theo dõi", data="cmd:watch"), rich.button("⚙️ Cài đặt", data="cmd:setting"),
+                     rich.button("📊 Chi phí", data="cmd:status"), rich.button("🔧 Kiểm tra", data="cmd:diag")]),
+           "<footer>/help — hướng dẫn · /watch — theo dõi tự động · /setting — thông số Kronos · /status — credit và chi phí · "
+           "/diag — kiểm tra máy chủ và kết nối tới các sàn</footer>"]
     return "".join(out)
 
 
@@ -94,6 +99,8 @@ class Ctx:
     boot: float = 0.0                               # seconds the worker took to start for this update (0 if it was running)
     billing: Callable[[], dict] | None = None       # the hosting account's own figures, for /status
     versions: Callable[[], list] | None = None      # upstream.rows(): what runs here and whether newer exists, for /status
+    watch_cost: dict | None = None                  # usage.prices(...) of the worker that runs the watches (it shuts down sooner)
+    heartbeat: Callable[[], dict | None] | None = None  # {"t": epoch} of the scheduler's last look at the watches, for /diag
 
 
 def scrub(ctx: Ctx, text: str) -> str:
@@ -216,9 +223,21 @@ def describe(req: Req) -> str:
     return f"{what} · {TF_LABEL.get(req.interval, req.interval)} · {far} · {req.paths} paths · {req.model}"
 
 
-def keyboard(rid: str, req: Req, url: str) -> dict:
+def watchable(req: Req) -> bool:
+    return req.kind != "csv" and market.seconds(req.interval) >= watchlib.MIN_INTERVAL
+
+
+def watch_button(rid: str, req: Req, watching: bool) -> tuple[str, str] | None:
+    """(label, callback data) of the button that starts or stops watching what a result shows."""
+    if not watchable(req):
+        return None
+    return ("🔕 Dừng theo dõi", f"uw:{watchlib.watch_id(req.to_dict())}") if watching else ("🔔 Theo dõi", f"w:{rid}")
+
+
+def keyboard(rid: str, req: Req, url: str, watching: bool = False) -> dict:
     """Buttons under a result. At most four short labels per row, so phones don't cut them off."""
-    rows = [[{"text": "📈 Biểu đồ tương tác", "url": url}]]
+    wb = watch_button(rid, req, watching)
+    rows = [[{"text": "📈 Biểu đồ tương tác", "url": url}] + ([{"text": wb[0], "callback_data": wb[1]}] if wb else [])]
     if req.kind != "csv":
         tfs = [t for t in ("1h", "4h", "1d", "1w") if t != req.interval][:3]
         rows.append([{"text": "🔁 Lại", "callback_data": f"re:{rid}"}] +
@@ -228,9 +247,10 @@ def keyboard(rid: str, req: Req, url: str) -> dict:
     return {"inline_keyboard": rows}
 
 
-def buttons(rid: str, req: Req, url: str) -> str:
+def buttons(rid: str, req: Req, url: str, watching: bool = False) -> str:
     """The same buttons as keyboard(), as rows inside a rich message."""
-    rows = [rich.row([rich.button("📈 Biểu đồ tương tác", url=url, style="primary")])]
+    wb = watch_button(rid, req, watching)
+    rows = [rich.row([rich.button("📈 Biểu đồ tương tác", url=url, style="primary")] + ([rich.button(wb[0], data=wb[1])] if wb else []))]
     if req.kind != "csv":
         tfs = [t for t in ("1h", "4h", "1d", "1w") if t != req.interval][:3]
         rows.append(rich.row([rich.button("🔁 Lại", data=f"re:{rid}")] + [rich.button(TF_LABEL[t], data=f"tf:{rid}:{t}") for t in tfs]))
@@ -269,13 +289,19 @@ def infer_interval(ts) -> str | None:
     return next((name for name in INTERVALS if market.seconds(name) == gap), None)
 
 
-def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
+def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None, watch: dict | None = None, mark: bool = False) -> dict:
+    """Make one forecast and send it. Returns {"state": "sent", "r": the result} or {"state": "error", "error": text}.
+
+    watch: the record of the watch this run is for. Such a run says nothing until it has a result (nobody asked just
+    now), and returns {"state": "same"} when no candle has closed since the watch's last forecast.
+    mark: the result is the first of a watch being set up, so its button offers to stop the watch.
+    """
     t_run = time.time()
-    status = say(ctx, chat_id, f"⏳ {describe(req)}\nĐang lấy dữ liệu…")
-    mid = status.get("message_id")
+    mid = None if watch else say(ctx, chat_id, f"⏳ {describe(req)}\nĐang lấy dữ liệu…").get("message_id")
 
     def tell(text: str) -> None:
-        say(ctx, chat_id, text, edit=mid)
+        if not watch:
+            say(ctx, chat_id, text, edit=mid)
 
     try:
         if ctx.warm:
@@ -309,6 +335,8 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
                 req.base, req.quote, req.perp = req.alts[mk.reading - 1]
             req.alts = None
 
+        if watch and watch.get("last") == render.epoch(mk.df["timestamps"].iloc[-1]):
+            return {"state": "same"}  # the candle the watch is waiting for is not in the data yet
         iv = market.seconds(req.interval)
         prices = mk.df[["open", "high", "low", "close", "volume"]].to_numpy(dtype="float64")
         if not np.isfinite(prices).all():
@@ -352,6 +380,13 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
             raise market.DataError("Kronos cho giá âm ở hơn nửa số đường giá: mã này đã rơi quá sâu trong các nến gần đây, "
                                    "ngoài thang đo mà model dùng được. Bạn thử khung nến nhỏ hơn nhé.")
         r["history"] = out.get("history", len(rows))
+        if req.kind != "csv":  # for /watch: when the next candle is finished, and about how many close in a month
+            try:
+                r["next_close"] = market.next_close(mk, iv)
+                times = None if mk.always_open else [render.epoch(t) for t in (mk.seen if mk.seen is not None else df["timestamps"])]
+                r["per_month"] = round(watchlib.per_month(iv, mk.always_open, times), 1)
+            except Exception:  # the forecast itself is fine without them
+                traceback.print_exc()
         if ctx.cost:  # start-up + everything up to here + two seconds to send + the wait before the worker shuts down
             r["cost"] = round(usage.one(ctx.cost, time.time() - (ctx.started or t_run) + 2, ctx.boot), 5)
         img = render.png(r, iv)
@@ -365,12 +400,17 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
             traceback.print_exc()
             unsaved, url = e, None
 
-        def old_way() -> dict:  # only if Telegram refuses the rich message
-            text = render.caption(r, url, iv) + ("" if url else "\n(Không lưu được kết quả nên lần này không có link và nút bấm.)")
-            return tg(ctx, "sendPhoto", files={"photo": ("kronos.png", img, "image/png")}, chat_id=chat_id,
-                      caption=text, parse_mode="HTML", reply_markup=keyboard(rid, req, url) if url else None)
+        watching = bool(watch) or mark or (watchable(req) and watchlib.path(ctx.data_dir, watchlib.watch_id(req.to_dict())).exists())
+        lead = f"🔔 Theo dõi tự động: nến {TF_LABEL.get(req.interval, req.interval)} vừa đóng." if watch else ""
 
-        sent = send(ctx, chat_id, render.rich_result(r, url, iv, buttons(rid, req, url) if url else ""), photo=img, fallback=old_way)
+        def old_way() -> dict:  # only if Telegram refuses the rich message
+            text = (lead + "\n" if lead else "") + render.caption(r, url, iv) \
+                + ("" if url else "\n(Không lưu được kết quả nên lần này không có link và nút bấm.)")
+            return tg(ctx, "sendPhoto", files={"photo": ("kronos.png", img, "image/png")}, chat_id=chat_id,
+                      caption=text, parse_mode="HTML", reply_markup=keyboard(rid, req, url, watching) if url else None)
+
+        sent = send(ctx, chat_id, render.rich_result(r, url, iv, buttons(rid, req, url, watching) if url else "", lead=lead),
+                    photo=img, fallback=old_way)
         ctx.sent.append(r)
         print(f"[run] {describe(req)} -> {rid}: sampling {r['seconds']}s on {r['device']}", flush=True)
         if sent and mid:
@@ -380,12 +420,15 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None) -> None:
                  "Đã có kết quả nhưng không gửi được ảnh, bạn thử lại nhé.")
         if unsaved:  # after the reply: writing the note commits the storage, which can take long while storage is failing
             note_error(ctx, "lưu kết quả " + describe(req), unsaved)
+        return {"state": "sent", "r": r} if sent else {"state": "error", "error": "Telegram không nhận tin nhắn kết quả"}
     except (ParseError, market.DataError) as e:
         tell(f"⚠️ {e}")
+        return {"state": "error", "error": str(e)}
     except Exception as e:
         traceback.print_exc()
         tell(f"❌ Có lỗi khi chạy dự báo: {type(e).__name__}: {scrub(ctx, str(e))[:300]}\nBạn thử lại sau ít phút nhé.")
         note_error(ctx, describe(req), e)
+        return {"state": "error", "error": f"{type(e).__name__}: {scrub(ctx, str(e))[:200]}"}
     except BaseException:  # the server is taking this worker away (preemption, time limit): don't leave "Đang chạy…" behind
         if mid:
             tg(ctx, "editMessageText", timeout=8, chat_id=chat_id, message_id=mid, rich_message={
@@ -455,8 +498,23 @@ def diag(ctx: Ctx, chat_id: int, owner: int | None = None) -> None:
     if owner:
         lines.append(f"Chủ bot: ID Telegram {owner} ("
                      + ("cố định bằng KRONOS_OWNER_ID)" if ctx.owner else "người đầu tiên gõ /start; muốn cố định thì đặt secret KRONOS_OWNER_ID)"))
+    lines.append(heartbeat_line(ctx))
     errors = store.read_errors(ctx.data_dir)[-5:]
     send(ctx, chat_id, diag_html(lines, errors))
+
+
+def heartbeat_line(ctx: Ctx, now: float | None = None) -> str:
+    """Whether the scheduled look at the watches is really happening."""
+    now = time.time() if now is None else now
+    try:
+        beat = ctx.heartbeat() if ctx.heartbeat else None
+    except Exception as e:
+        return f"Bộ hẹn giờ của /watch: không đọc được ({type(e).__name__})"
+    if not beat or not beat.get("t"):
+        return "Bộ hẹn giờ của /watch: chưa thấy chạy lần nào"
+    ago = max(0.0, now - float(beat["t"]))
+    ok = "✅" if ago < 3 * watchlib.TICK else "❌"
+    return f"{ok} Bộ hẹn giờ của /watch: lần kiểm tra gần nhất cách đây {ago / 60:.0f} phút (mỗi {watchlib.TICK // 60} phút một lần)"
 
 
 # ---------------------------------------------------------------- /status: credit and cost
@@ -605,6 +663,227 @@ def setting_button(ctx: Ctx, chat_id: int, state: dict, rest: str, mid: int | No
     send(ctx, chat_id, cfg.view(s, settings_note(ctx, s, note)), edit=mid, detect=True)
 
 
+# ---------------------------------------------------------------- /watch: a forecast each time a candle closes
+
+SHOW_TZ, SHOW_TZ_NAME = 7 * 3600, "giờ VN"  # the watch list shows times in the owner's own time
+ALL_WORDS = ("all", "tatca", "tất cả", "tat ca", "hết", "het")
+
+
+def clock(t: float) -> str:
+    return time.strftime("%H:%M %d/%m", time.gmtime(t + SHOW_TZ))
+
+
+def watch_name(req: Req, short: bool = False) -> str:
+    tf = TF_LABEL.get(req.interval, req.interval)
+    if short:
+        return f"{req.symbol.split(':')[-1] if req.kind == 'yahoo' else req.base} {tf}"
+    what = req.symbol if req.kind == "yahoo" else f"{req.base}/{req.quote} {'perp' if req.perp else 'spot'}" + (
+        f" · {market.NICE.get(req.exchange, req.exchange)}" if req.exchange else "")
+    return f"{what} · {tf}"
+
+
+def watch_each(ctx: Ctx, rec: dict) -> float | None:
+    """Dollars one run of this watch costs: what its runs have cost so far, or a guess before the first one."""
+    if rec.get("runs") and rec.get("usd"):
+        return rec["usd"] / rec["runs"]
+    if not ctx.watch_cost:
+        return None
+    return usage.one(ctx.watch_cost, float(rec.get("seconds") or 10.0) + usage.OVERHEAD_GUESS, usage.BOOT_GUESS)
+
+
+def watch_html(ctx: Ctx, recs: list[dict], note: str | None = None, now: float | None = None) -> str:
+    now = time.time() if now is None else now
+    code = lambda t: f"<code>{rich.esc(t)}</code>"
+    out = [f"<p>{rich.esc(note)}</p>" if note else "", "<h3>🔔 Theo dõi tự động</h3>"]
+    if not recs:
+        out.append(f"<p>Chưa theo dõi mã nào.</p><p>Gõ {code('/watch btc h4')} để bot tự chạy dự báo mỗi khi một nến H4 của BTC đóng, "
+                   f"hoặc bấm 🔔 Theo dõi dưới một kết quả.</p>")
+    else:
+        rows, total, known = [], 0.0, True
+        for rec in recs:
+            req = Req.from_dict(rec["req"])
+            each = watch_each(ctx, rec)
+            month = each * float(rec.get("per_month") or 0) if each is not None and rec.get("per_month") else None
+            total, known = total + (month or 0.0), known and month is not None
+            nxt = "⏸ tạm dừng" if rec.get("paused") else "trong ít phút" if float(rec.get("next") or 0) <= now else clock(rec["next"])
+            rows.append((rich.esc(f"{watch_name(req)} · {req.steps} nến" if req.steps else f"{watch_name(req)} · tới {req.horizon}"),
+                         rich.esc(nxt), str(int(rec.get("runs") or 0)), "≈ " + usage.money(month) if month is not None else "—"))
+        out.append(rich.table(rows, head=("Mã · khung · dự báo", "Lần tới", "Đã chạy", "Mỗi tháng")))
+        out.append(f"<p>Giờ ghi theo {SHOW_TZ_NAME}." + (f" Tổng cộng ≈ {usage.money(total)} mỗi tháng (ước tính)." if known and total else "") + "</p>")
+        paused = [rec for rec in recs if rec.get("paused")]
+        if paused:
+            out.append("<blockquote>" + rich.esc("⏸ Mã tạm dừng là mã lỗi nhiều lần liên tiếp. Gõ lại lệnh /watch của mã đó để bật lại.") + "</blockquote>")
+        stops = [rich.button("🔕 " + watch_name(Req.from_dict(rec["req"]), short=True), data=f"uwl:{rec['id']}") for rec in recs]
+        out += [rich.row(stops[i:i + 3]) for i in range(0, len(stops), 3)]
+    out.append(rich.row(([rich.button("🔕 Dừng tất cả", data="uwl:all", style="danger")] if len(recs) > 1 else [])
+                        + [rich.button("🔄 Cập nhật", data="uwl:"), rich.button("❓ Hướng dẫn", data="cmd:help")]))
+    out.append(f"<footer>Bot kiểm tra {watchlib.TICK // 60} phút một lần, nên kết quả tới trong vài phút sau khi nến đóng. Mỗi lần chạy tốn như một "
+               f"lần dự báo. /watch btc h4 — thêm · /unwatch btc h4 — dừng · tối đa {watchlib.MAX_WATCHES} mã · khung nhỏ nhất M15</footer>")
+    return "".join(out)
+
+
+def watch_list(ctx: Ctx, chat_id: int, note: str | None = None, edit: int | None = None) -> None:
+    """edit: the id of a watch list to replace (its own buttons were pressed) instead of sending another one."""
+    ctx.reload()
+    send(ctx, chat_id, watch_html(ctx, watchlib.read_all(ctx.data_dir), note), detect=True, edit=edit)
+
+
+def _watch_refusal(ctx: Ctx, req: Req) -> str | None:
+    """Why this cannot be watched, or None."""
+    if req.kind == "csv":
+        return "File CSV không theo dõi tự động được: bot không tự lấy được nến mới của file."
+    if market.seconds(req.interval) < watchlib.MIN_INTERVAL:
+        return f"Khung nhỏ nhất theo dõi được là M15 (bot kiểm tra {watchlib.TICK // 60} phút một lần, và khung nhỏ hơn sẽ rất tốn credit)."
+    recs = watchlib.read_all(ctx.data_dir)
+    if len(recs) >= watchlib.MAX_WATCHES and watchlib.watch_id(req.to_dict()) not in {r["id"] for r in recs}:
+        return f"Đang theo dõi {len(recs)} mã, là mức tối đa. Dừng bớt một mã bằng /watch rồi thêm lại nhé."
+    return None
+
+
+def _watch_save(ctx: Ctx, chat_id: int, req: Req, r: dict) -> None:
+    """Store the watch for `req` after the forecast `r` of the same request, and show the list.
+
+    That forecast is not counted among the watch's runs: it was asked for by hand and cost what a chat forecast costs.
+    """
+    now = time.time()
+    fresh = watchlib.new(req.to_dict(), chat_id, ctx.base_url, now)
+    old = watchlib.read(ctx.data_dir, fresh["id"]) or {}
+    nxt = float(r.get("next_close") or 0)
+    rec = {**fresh, **{k: old[k] for k in ("created", "runs", "usd") if k in old},
+           "last": r.get("last_t"), "next": nxt if nxt > now else 0.0, "seconds": r.get("seconds"), "per_month": r.get("per_month")}
+    watchlib.write(ctx.data_dir, rec)
+    ctx.commit()
+    when = f"lúc {clock(rec['next'])} ({SHOW_TZ_NAME}), khi nến đang chạy đóng" if rec["next"] else f"trong khoảng {watchlib.TICK // 60} phút tới"
+    watch_list(ctx, chat_id, f"✅ {'Đã cập nhật' if old else 'Đã bật'} theo dõi {watch_name(req)}. Lần chạy tự động tới: {when}.")
+
+
+def watch_add(ctx: Ctx, chat_id: int, state: dict, words: str) -> None:
+    """/watch btc h4: forecast now (which also proves the symbol works), then again each time a candle closes."""
+    try:
+        req = parse(words, cfg.load(state))
+    except ParseError as e:
+        say(ctx, chat_id, f"⚠️ {e}")
+        return
+    ctx.reload()
+    why = _watch_refusal(ctx, req)
+    if why:
+        say(ctx, chat_id, f"⚠️ {why}")
+        return
+    out = run(ctx, chat_id, req, mark=True)
+    if out.get("state") != "sent":
+        say(ctx, chat_id, "Chưa bật theo dõi, vì lần chạy thử ở trên không ra kết quả.")
+        return
+    _watch_save(ctx, chat_id, req, out["r"])  # req now holds the reading of the ticker that was found
+
+
+def watch_from_result(ctx: Ctx, chat_id: int, rid: str) -> None:
+    """The 🔔 button under a result: watch what that result shows, without forecasting it once more."""
+    prev = load_result(ctx, rid) if rid else None
+    if not prev or not isinstance(prev.get("req"), dict):
+        say(ctx, chat_id, "Kết quả này đã cũ. Gõ /watch kèm mã và khung nến, ví dụ: /watch btc h4")
+        return
+    req = Req.from_dict(prev["req"])
+    ctx.reload()
+    why = _watch_refusal(ctx, req)
+    if why:
+        say(ctx, chat_id, f"⚠️ {why}")
+        return
+    _watch_save(ctx, chat_id, req, prev)
+
+
+def watch_remove(ctx: Ctx, chat_id: int, arg: str, typed: bool = False, edit: int | None = None) -> None:
+    """A stop button (arg: a watch id or "all") or /unwatch followed by words (typed). edit: as in watch_list."""
+    ctx.reload()
+    recs = watchlib.read_all(ctx.data_dir)
+    arg = arg.strip()
+    if arg.lower() in ALL_WORDS:
+        gone = recs
+    elif not typed:
+        gone = [r for r in recs if r["id"] == arg]
+    elif arg.isdigit():
+        gone = recs[int(arg) - 1:int(arg)] if int(arg) >= 1 else []
+    else:
+        try:
+            req = parse(arg, {})
+        except ParseError as e:
+            say(ctx, chat_id, f"⚠️ {e}")
+            return
+        name = req.symbol.upper() if req.kind == "yahoo" else req.base.upper()
+        same = lambda r: (r["req"].get("symbol", "").upper() if r["req"].get("kind") == "yahoo" else r["req"].get("base", "").upper()) == name
+        gone = [r for r in recs if same(r) and (not req.interval_given or r["req"].get("interval") == req.interval)]
+        if len(gone) > 1:
+            watch_list(ctx, chat_id, f"Có {len(gone)} mục khớp với “{arg}”. Bấm nút 🔕 của mục bạn muốn dừng.")
+            return
+    if not gone:
+        watch_list(ctx, chat_id, "Không có mục theo dõi nào khớp." if typed else "Mục này đã dừng từ trước.", edit=edit)
+        return
+    for r in gone:
+        watchlib.remove(ctx.data_dir, r["id"])
+    ctx.commit()
+    watch_list(ctx, chat_id, "🔕 Đã dừng theo dõi " + ", ".join(watch_name(Req.from_dict(r["req"])) for r in gone) + ".", edit=edit)
+
+
+def run_watches(ctx: Ctx, ids: list[str]) -> list[tuple[str, str]]:
+    """The scheduled part: forecast every due watch among `ids` and note when each is due next. Returns (id, what happened)."""
+    t0 = ctx.started or time.time()
+    done: list[tuple[str, str]] = []
+    try:
+        owner = ctx.owner or load_state(ctx).get("owner_id")
+        for wid in ids:
+            rec = watchlib.read(ctx.data_dir, wid)
+            if not rec or rec.get("paused") or float(rec.get("next") or 0) > time.time() + watchlib.EARLY or rec.get("chat_id") != owner:
+                done.append((wid, "skipped"))  # removed or handled since the scheduler looked, or left by an earlier owner
+                continue
+            if any(what != "skipped" for _, what in done):  # the start-up was paid once, by the first watch of this batch
+                ctx.started, ctx.boot = time.time(), 0.0
+            req = Req.from_dict(rec["req"])
+            ctx.base_url = rec.get("base_url") or ctx.base_url
+            try:
+                out = run(ctx, rec["chat_id"], req, watch={**rec, "id": wid})
+            except Exception as e:
+                traceback.print_exc()
+                out = {"state": "error", "error": f"{type(e).__name__}: {scrub(ctx, str(e))[:200]}"}
+            done.append((wid, out["state"]))
+            try:
+                ctx.reload()
+            except Exception:
+                traceback.print_exc()
+            rec = watchlib.read(ctx.data_dir, wid)
+            if not rec:  # stopped while its forecast was being made
+                continue
+            now, name = time.time(), watch_name(req)
+            if out["state"] == "sent":
+                r = out["r"]
+                nxt = float(r.get("next_close") or 0)
+                rec.update(last=r.get("last_t"), next=nxt if nxt > now else now + watchlib.TICK, misses=0, fails=0, seconds=r.get("seconds"),
+                           per_month=r.get("per_month") or rec.get("per_month"), runs=int(rec.get("runs") or 0) + 1,
+                           usd=float(rec.get("usd") or 0) + float(r.get("cost") or 0))
+            elif out["state"] == "same":
+                rec["misses"] = int(rec.get("misses") or 0) + 1
+                rec["next"] = now + watchlib.retry_after(rec["misses"])
+            else:
+                rec["fails"] = fails = int(rec.get("fails") or 0) + 1
+                rec["next"] = now + watchlib.retry_after(fails)
+                if fails >= watchlib.PAUSE_AT:
+                    rec["paused"] = str(out.get("error") or "lỗi")[:200]
+                    say(ctx, rec["chat_id"], f"⏸ Đã tạm dừng theo dõi {name} sau {fails} lần lỗi liên tiếp.\nLỗi gần nhất: {rec['paused']}\n"
+                                             f"Gõ /watch kèm mã và khung nến để bật lại.")
+                elif fails == watchlib.WARN_AT:
+                    say(ctx, rec["chat_id"], f"⚠️ Theo dõi {name}: {fails} lần liên tiếp chưa chạy được.\nLỗi: {str(out.get('error') or '')[:200]}\n"
+                                             f"Bot sẽ thử lại thưa dần và tạm dừng sau {watchlib.PAUSE_AT} lần.")
+            watchlib.write(ctx.data_dir, {**rec, "id": wid})
+            ctx.commit()
+    finally:
+        if ctx.cost:
+            try:
+                store.add_usage(ctx.data_dir, {"t0": t0, "t1": time.time(), "boot": round(ctx.boot, 1), "n": len(ctx.sent), "w": ctx.cost,
+                                               "watch": True})
+                ctx.commit()
+            except Exception:
+                traceback.print_exc()
+    return done
+
+
 # ---------------------------------------------------------------- updates
 
 def handle_update(ctx: Ctx, update: dict) -> None:
@@ -688,8 +967,20 @@ def _route(ctx: Ctx, update: dict, chat_id: int, text: str, owner: int | None = 
         if kind == "set":
             setting_button(ctx, chat_id, state, rest, (cb.get("message") or {}).get("message_id"))
             return
+        if kind == "w":
+            watch_from_result(ctx, chat_id, rest)
+            return
+        if kind == "uw":  # under a result: the result stays, the list comes as a new message
+            watch_remove(ctx, chat_id, rest)
+            return
+        if kind == "uwl":  # the watch list's own buttons: the list is replaced where it stands
+            mid = (cb.get("message") or {}).get("message_id")
+            watch_remove(ctx, chat_id, rest, edit=mid) if rest else watch_list(ctx, chat_id, edit=mid)
+            return
         if kind == "cmd":
-            if rest == "setting":
+            if rest == "watch":
+                watch_list(ctx, chat_id)
+            elif rest == "setting":
                 setting_command(ctx, chat_id, state, "/setting")
             elif rest == "diag":
                 diag(ctx, chat_id, owner)
@@ -759,6 +1050,12 @@ def _route(ctx: Ctx, update: dict, chat_id: int, text: str, owner: int | None = 
         status(ctx, chat_id)
     elif cmd in ("/setting", "/settings", "/set", "/caidat"):
         setting_command(ctx, chat_id, state, text)
+    elif cmd in ("/watch", "/theodoi"):
+        words = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
+        watch_add(ctx, chat_id, state, words) if words else watch_list(ctx, chat_id)
+    elif cmd in ("/unwatch", "/botheodoi"):
+        words = text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else ""
+        watch_remove(ctx, chat_id, words, typed=True) if words else watch_list(ctx, chat_id)
     elif cmd.startswith("/") and cmd not in ("/f", "/forecast"):
         say(ctx, chat_id, "Mình không có lệnh đó. Gõ /help để xem cách dùng.")
     else:
@@ -788,6 +1085,13 @@ def rich_selftest(ctx: Ctx, chat_id: int, r: dict, img: bytes, interval_s: int) 
         ("kết quả kèm ảnh và nút bấm", lambda: send(ctx, chat_id, render.rich_result(r, "https://example.com/c/selfcheck", interval_s,
                                                                                 buttons("selfcheck", req, "https://example.com/c/selfcheck")),
                                                     photo=img, quiet=True)),
+        ("danh sách theo dõi (/watch)", lambda: send(ctx, chat_id, watch_html(ctx, [
+            {**watchlib.new(req.to_dict(), chat_id, ""), "next": time.time() + 3600, "runs": 3, "usd": 0.006, "per_month": 720.0},
+            {**watchlib.new({**req.to_dict(), "interval": "4h"}, chat_id, ""), "paused": "ví dụ", "per_month": 180.0}], "✅ Kiểm tra"),
+            detect=True, quiet=True)),
+        ("kết quả của theo dõi tự động", lambda: send(ctx, chat_id, render.rich_result(
+            r, "https://example.com/c/selfcheck", interval_s, buttons("selfcheck", req, "https://example.com/c/selfcheck", watching=True),
+            lead="🔔 Theo dõi tự động: nến H1 vừa đóng."), photo=img, quiet=True)),
     ]
     out = []
     reason = lambda since: ctx.refused[since][1] if len(ctx.refused) > since else "không có câu trả lời"

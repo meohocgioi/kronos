@@ -1,9 +1,11 @@
 """Kronos Forecast Telegram bot on Modal.
 
-Two pieces, both scale-to-zero (nothing runs, and nothing is billed, while the bot is idle):
-  web     - receives Telegram's webhook calls and serves the shareable chart pages. Light image; answers at once.
-  process - handles one update end to end: fetches candles, samples the paths with Kronos, draws the chart, replies.
-            Pinned to a region so exchanges that block US servers can be reached.
+The pieces all scale to zero (nothing runs, and nothing is billed, while the bot is idle):
+  web       - receives Telegram's webhook calls and serves the shareable chart pages. Light image; answers at once.
+  process   - handles one update end to end: fetches candles, samples the paths with Kronos, draws the chart, replies.
+              Pinned to a region so exchanges that block US servers can be reached.
+  tick      - every five minutes, a few seconds in the light image: which watches (/watch) have a candle closing now?
+  watch_run - started by tick only when some are due: forecasts them and sends the results, then shuts down at once.
 
 There is no GPU. The prefix-cached sampler (bot/fast.py) produces the reference sampler's paths in two to three seconds
 on two CPU cores, so the bot needs neither a GPU nor a payment method on the Modal account.
@@ -27,6 +29,7 @@ REGION = os.environ.get("KRONOS_REGION", "ap")  # where candles are fetched from
 CORES = 2                                       # physical CPU cores for the worker
 MEMORY = 3072                                   # MiB for the worker
 IDLE, WEB_IDLE = 60, 120                        # seconds a worker / the web endpoint stays up after its last request
+WATCH_IDLE = 2                                  # the same for the scheduler and the watch worker: nothing follows their work
 DATA = Path("/data")
 
 app = modal.App(APP_NAME)
@@ -130,6 +133,10 @@ def _versions() -> list:
     return upstream.rows()
 
 
+def _heartbeat():
+    return seen.get("tick")
+
+
 _fresh = [True]  # the first update a container handles also paid for the container's start-up
 
 
@@ -145,8 +152,78 @@ def process(update: dict, base_url: str, received: float = 0.0) -> None:
                    info=_describe, warm=_warm, commit=vol.commit, reload=vol.reload, owner=_forced_owner(),
                    answer_callbacks=False,  # the web endpoint answers button presses in its webhook reply
                    cost=usage.prices(CORES, MEMORY, REGION, IDLE, WEB_IDLE), started=started, boot=boot, billing=_billing,
-                   versions=_versions)
+                   versions=_versions, watch_cost=usage.prices(CORES, MEMORY, REGION, WATCH_IDLE, 0), heartbeat=_heartbeat)
     core.handle_update(ctx, update)
+
+
+@app.function(image=worker_image, secrets=[secret], volumes={str(DATA): vol}, region=REGION, cpu=CORES, memory=MEMORY,
+              timeout=1800, max_containers=1, scaledown_window=WATCH_IDLE)
+def watch_run(ids: list, spawned: float = 0.0) -> list:
+    """Forecast the watches the scheduler found due. One container takes the whole batch, so its start-up is paid once."""
+    from bot import core, usage
+    started = time.time()
+    boot = min(120.0, max(0.0, started - spawned)) if spawned and _fresh[0] else 0.0
+    _fresh[0] = False
+    try:
+        base_url = web.get_web_url().rstrip("/")  # only for a watch stored without its link (none should be)
+    except Exception:
+        base_url = ""
+    ctx = core.Ctx(token=os.environ["TELEGRAM_TOKEN"].strip(), data_dir=DATA, base_url=base_url, forecast=_forecast, info=_describe,
+                   warm=_warm, commit=vol.commit, reload=vol.reload, owner=_forced_owner(),
+                   cost=usage.prices(CORES, MEMORY, REGION, WATCH_IDLE, 0), started=started, boot=boot)
+    out = core.run_watches(ctx, ids)
+    print(f"[watch] {out}", flush=True)
+    return out
+
+
+def _look(scheduled: bool) -> dict:
+    """Which watches are due? On the schedule: start the worker for them and leave a heartbeat for /diag."""
+    from bot import watch
+
+    vol.reload()
+    now = time.time()
+    recs = watch.read_all(DATA)
+    ids = [r["id"] for r in watch.due(recs, now)]
+    if scheduled:
+        try:
+            seen.put("tick", {"t": now, "commit": os.environ.get("BOT_COMMIT", ""), "watches": len(recs), "due": len(ids)})
+        except Exception:
+            traceback.print_exc()  # the heartbeat is only information; the watches matter
+        if ids:
+            watch_run.spawn(ids, now)
+    return {"watches": len(recs), "due": len(ids)}
+
+
+@app.function(image=web_image, secrets=[secret], volumes={str(DATA): vol}, schedule=modal.Cron("*/5 * * * *"), timeout=120,
+              max_containers=1, scaledown_window=WATCH_IDLE)
+def tick() -> None:
+    """Runs by itself every five minutes once the app is deployed (bot/watch.py's TICK says the same)."""
+    _look(True)
+
+
+@app.function(image=web_image, volumes={str(DATA): vol}, timeout=120)
+def watch_look() -> dict:
+    """What tick does, without starting anything: for the check after a deploy."""
+    return _look(False)
+
+
+@app.local_entrypoint()
+def check_watch() -> None:
+    """`modal run -m bot.modal_app::check_watch`, after a deploy: the scheduler's look works, and the deployed schedule fires.
+
+    The second part waits for a heartbeat written by this very version (up to one interval plus a margin).
+    """
+    out = watch_look.remote()
+    print(f"The scheduler's look at the watches works: {out['watches']} stored, {out['due']} due now.")
+    want, deadline = os.environ.get("GITHUB_SHA", ""), time.time() + 450
+    while True:
+        beat = seen.get("tick") or {}
+        if beat.get("t") and (beat.get("commit") == want if want else time.time() - beat["t"] < 330):
+            print(f"The schedule fires: last look {time.time() - beat['t']:.0f}s ago, by this version.")
+            return
+        if time.time() > deadline:
+            raise SystemExit("The scheduled look at the watches did not run within 7 minutes of the deploy. /watch would never fire.")
+        time.sleep(15)
 
 
 @app.function(image=worker_image, region=REGION, cpu=CORES, memory=3072, timeout=900)

@@ -12,6 +12,8 @@ Everything is on [Modal](https://modal.com) (`bot/modal_app.py`), on CPUs only:
 |---|---|
 | `web` | Receives Telegram's webhook calls and serves the shareable chart pages (`/c/<id>`) |
 | `process` | Handles one message: fetches candles, samples the paths with Kronos, draws the chart, replies. Pinned to a region (`KRONOS_REGION`, default `ap`) because some exchanges block US servers |
+| `tick` | Every five minutes, for a few seconds in the light image: looks which watches (`/watch`) have a candle closing now, and starts `watch_run` only if some do |
+| `watch_run` | Forecasts the watches that are due and sends the results, then shuts down after two seconds (nothing follows it, unlike a chat message) |
 
 Crypto candles come from the exchange you name; if it can't be reached the bot tries Binance, OKX, Bybit and others
 in turn and says which one it used. Stocks, forex, indices and futures come from Yahoo Finance.
@@ -200,6 +202,25 @@ not in the estimate.
   sampler-against-reference check on the new code and deploys only if it passes.
 - **Model weights**: copied from Hugging Face into the image when the image is built, so they change only when the
   image is rebuilt. `/status` compares them with what Hugging Face serves now.
+
+### Watching (`/watch`)
+
+`/watch btc h4` makes a forecast now and then one each time an H4 candle of BTC closes. `/watch` alone shows the
+list (when each runs next, how often it has run, about what it costs per month); `/unwatch btc h4`, `/unwatch 2`
+or `/unwatch all` stop one, as do the buttons in the list and the 🔕 button under a result. A result that is not
+watched has a 🔔 button that starts a watch without forecasting again.
+
+- A watch is one market and one timeframe. Asking again for the same one changes its paths, model or horizon.
+- At most 10 watches, and no timeframe under M15: the scheduler looks every five minutes, and an M15 watch already
+  makes 2,880 forecasts a month.
+- Around the clock (crypto), a candle's close is plain arithmetic. With trading hours, the next close is the next
+  candle the market has been seen trading, cut short at the session's close when Yahoo says when that is.
+- A look that finds no new candle (data that lags, a holiday) costs one worker start and is repeated after 5, 10,
+  20... minutes, up to every two hours. Errors are repeated the same way; the owner is told after 3 in a row, and
+  after 12 the watch is paused until its `/watch` command is sent again.
+- The watch's own cost is in the list; `/status` counts its results with the others. The scheduler itself is about
+  8,640 runs of a few seconds a month on Modal's smallest container.
+- `/diag` says when the scheduler last looked. The deploy workflow's last step waits for one look by the new version.
 
 ### Rich messages
 

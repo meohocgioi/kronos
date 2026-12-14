@@ -53,6 +53,7 @@ class Market:
     label: str = ""    # what was loaded, e.g. "LTC/USDT perp"
     reading: int = 0   # which reading of the ticker was found: 0 is the first, 1.. index load_crypto's `alts`
     seen: pd.Series | None = None  # a longer run of candle times ending at df's last one: the trading hours are read from it
+    session_end: pd.Timestamp | None = None  # exchange-local end of the regular session the source calls current, if it says
 
 
 def seconds(s: str) -> int:
@@ -185,8 +186,10 @@ def fetch_yahoo(ticker: str, tf: str, n: int) -> tuple[pd.DataFrame, str]:
     d.index = d.index.tz_localize(None)  # exchange-local wall clock
     d = d.rename(columns=str.lower)[["open", "high", "low", "close", "volume"]]
     now = pd.Timestamp.now(tz=tz).tz_localize(None)
-    d = _closed_yahoo(d, tf, now, n, ticker, session_end=_session_end(meta, tz), last_price=meta.get("regularMarketPrice"),
+    session_end = _session_end(meta, tz)
+    d = _closed_yahoo(d, tf, now, n, ticker, session_end=session_end, last_price=meta.get("regularMarketPrice"),
                       around_the_clock=meta.get("instrumentType") == "CRYPTOCURRENCY")
+    d.attrs["session_end"] = session_end  # read by load_yahoo; kept off the return value, which callers unpack as a pair
     return d, f"UTC{off[:3]}:{off[3:]}"
 
 
@@ -434,7 +437,7 @@ def load_yahoo(tv_symbol: str, tf: str, n: int) -> Market:
     ticker, note = to_yahoo(tv_symbol)
     df, tz = fetch_yahoo(ticker, tf, max(n, SEEN))  # more than the model reads: trading hours come from the longer run
     m = Market(df.tail(n).reset_index(drop=True), f"Yahoo Finance {ticker}" + (f" ({note})" if note else ""), tz, False,
-               seen=df["timestamps"])
+               seen=df["timestamps"], session_end=df.attrs.get("session_end"))
     m.label = tv_symbol
     return m
 
@@ -491,3 +494,34 @@ def future_index(ts: pd.Series, iv: int, always_open: bool, steps: int | None = 
     if len(out) < n:
         raise DataError("Mình không xác định được giờ giao dịch từ dữ liệu này nên chưa đặt được mốc thời gian cho các nến dự báo.")
     return pd.DatetimeIndex(out)
+
+
+def utc_offset(tz: str) -> int:
+    """Seconds east of UTC for a Market.tz such as "UTC+07:00" ("UTC" and anything unexpected: 0)."""
+    m = re.fullmatch(r"UTC([+-])(\d{2}):(\d{2})", tz or "")
+    return (1 if m.group(1) == "+" else -1) * (int(m.group(2)) * 3600 + int(m.group(3)) * 60) if m else 0
+
+
+def next_close(mk: Market, iv: int) -> float:
+    """When the candle after the market's last one is finished, as UTC epoch seconds (for /watch).
+
+    Around the clock that is two candles after the last one opened. With trading hours it is the next candle the
+    market has been seen trading, cut short at the session's close when the source says when that is. Where it does
+    not, the answer errs late rather than early: a watch that looks too early finds nothing and has to come back.
+    """
+    ts = mk.df["timestamps"]
+    last, step, day = ts.iloc[-1], pd.Timedelta(seconds=iv), pd.Timedelta(days=1)
+    if mk.always_open:
+        end = last + 2 * step
+    else:
+        start = future_index(ts, iv, False, steps=1, seen=mk.seen)[0]
+        end = start + step
+        tod = mk.session_end - mk.session_end.normalize() if mk.session_end is not None else None  # when a session ends
+        if iv >= 604800:
+            monday = start.normalize() - start.weekday() * day
+            end = monday + 4 * day + tod if tod is not None else monday + 5 * day  # Friday's close, else Saturday
+        elif iv >= 86400:
+            end = start.normalize() + (tod if tod is not None else day)
+        elif tod is not None and start < start.normalize() + tod < end:
+            end = start.normalize() + tod
+    return (end - pd.Timestamp(0)).total_seconds() - utc_offset(mk.tz)

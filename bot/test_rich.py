@@ -129,7 +129,7 @@ def test_every_kind_of_message_is_valid_rich_html():
     for r in (a_result(), a_result(odd=True), a_result(floored=True)):
         req = Req.from_dict(r["req"])
         c = check(render.rich_result(r, "https://bot.test/c/abc", 14400, core.buttons("abc", req, "https://bot.test/c/abc")))
-        assert [b.get("url") for b in c.buttons][0] == "https://bot.test/c/abc" and len(c.buttons) == 9
+        assert [b.get("url") for b in c.buttons][0] == "https://bot.test/c/abc" and len(c.buttons) == 10
         check(render.rich_result(r, None, 14400, ""))
 
 
@@ -308,8 +308,8 @@ def test_selftest_reports_what_telegram_refused_and_cleans_up(bot, monkeypatch):
     img = render.png(r, 14400)
     bot.ctx.strict = True
     out = core.rich_selftest(bot.ctx, OWNER, r, img, 14400)
-    assert [why for _, why in out] == [""] * 7 and len(out) == 7
-    assert sum(m == "deleteMessage" for m, p, f in bot.calls) == 6 and bot.plain_calls() == []
+    assert [why for _, why in out] == [""] * 9 and len(out) == 9
+    assert sum(m == "deleteMessage" for m, p, f in bot.calls) == 8 and bot.plain_calls() == []
     assert all(p.get("disable_notification") for m, p, f in bot.calls if m == "sendRichMessage")
     fake = core.tg
 
@@ -321,4 +321,5 @@ def test_selftest_reports_what_telegram_refused_and_cleans_up(bot, monkeypatch):
 
     monkeypatch.setattr(core, "tg", refuses_photos)
     out = core.rich_selftest(bot.ctx, OWNER, r, img, 14400)
-    assert [what for what, why in out if why] == ["kết quả kèm ảnh và nút bấm"] and out[-1][1] == "Bad Request: wrong media"
+    assert [what for what, why in out if why] == ["kết quả kèm ảnh và nút bấm", "kết quả của theo dõi tự động"]
+    assert out[-1][1] == "Bad Request: wrong media"

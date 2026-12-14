@@ -170,7 +170,7 @@ def sampling_note(r: dict) -> str:
     return " · ".join(parts)
 
 
-def rich_result(r: dict, url: str | None, interval_s: int, buttons: str = "", photo: bool = True) -> str:
+def rich_result(r: dict, url: str | None, interval_s: int, buttons: str = "", photo: bool = True, lead: str = "") -> str:
     """The result as a Telegram rich message: title, the chart, a table of the numbers, the verdict, the buttons."""
     d, last, e = r["dec"], r["last"], -1
     esc = rich.esc
@@ -183,7 +183,7 @@ def rich_result(r: dict, url: str | None, interval_s: int, buttons: str = "", ph
         ("Dải 25–75%", f"{fmt(r['p25'][e], d)} – {fmt(r['p75'][e], d)}"),
         ("Paths kết thúc cao hơn", f"<b>{r['up_pct']:.0f}%</b> / {r['paths_n']}"),
     ]
-    out = [f"<h3>{esc(title(r))}</h3>",
+    out = [f"<p>{esc(lead)}</p>" if lead else "", f"<h3>{esc(title(r))}</h3>",
            f"<p>Dự báo {r['steps']} nến {r['tf']} → {esc(until(r, interval_s))} ({esc(r['tz'])})</p>"]
     if photo:
         out.append(f'<img src="tg://photo?id={PHOTO_ID}"/>')

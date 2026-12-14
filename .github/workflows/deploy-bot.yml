@@ -90,3 +90,6 @@ jobs:
       # Says only whether the figures can be read, never the figures: this log is public.
       - name: Say which of Modal's billing figures /status can read
         run: modal run -m bot.modal_app::check_billing
+      # Last, so the schedule has had time to fire once: /watch depends on it and nothing else would show it is dead.
+      - name: Check that the schedule behind /watch runs
+        run: modal run -m bot.modal_app::check_watch

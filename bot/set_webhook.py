@@ -34,6 +34,7 @@ call("getMe")  # fails here, with Telegram's own message, if the token is wrong
 # Pending updates are kept: on a first setup they are the owner's own /start, sent while the deploy was running.
 call("setWebhook", url=f"{url}/tg", secret_token=webhook_secret(token), allowed_updates=["message", "callback_query"])
 call("setMyCommands", commands=[{"command": "help", "description": "Cách dùng và ví dụ"},
+                                {"command": "watch", "description": "Theo dõi tự động: chạy dự báo mỗi khi nến đóng"},
                                 {"command": "setting", "description": "Thông số Kronos: model, paths, số nến, T, top-p…"},
                                 {"command": "status", "description": "Credit còn lại và chi phí 10 ngày gần nhất"},
                                 {"command": "diag", "description": "Kiểm tra máy chủ và kết nối tới các sàn"}])
