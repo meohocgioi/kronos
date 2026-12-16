@@ -397,3 +397,12 @@ def test_the_scheduler_starts_one_worker_for_all_due_watches_and_none_otherwise(
     assert M._heartbeat()["due"] == 2 and abs(M._heartbeat()["t"] - now) < 5
     monkeypatch.setattr(M, "seen", type("S", (), {"put": lambda self, k, v: 1 / 0})())
     assert M._look(True)["due"] == 2 and len(spawned) == 2                 # a heartbeat that cannot be written stops nothing
+
+
+def test_a_result_records_how_far_the_price_is_from_what_kronos_was_shown(bot, monkeypatch):
+    claim(bot)
+    crypto(monkeypatch, [closed_hour()])
+    core.handle_update(bot.ctx, message("btc h1 200"))
+    r = bot.ctx.sent[-1]
+    closes = [row[3] for row in bot.given]
+    assert len(closes) == r["history"] and abs(r["wmean"] - sum(closes) / len(closes)) < 1e-6 and abs(r["wz"]) < 5

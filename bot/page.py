@@ -4,7 +4,7 @@ from __future__ import annotations
 import html
 import json
 
-from .render import DISCLAIMER, floored_note, fmt, odd_note, pct, sampling_note, title, until, when
+from .render import DISCLAIMER, far_note, floored_note, fmt, odd_note, pct, sampling_note, title, until, when
 
 TEMPLATE = r"""<!doctype html>
 <html lang="vi"><head>
@@ -133,7 +133,7 @@ def build(r: dict, base_url: str, interval_s: int) -> str:
         "__IMG__": f"{base_url}/c/{r['id']}.png", "__VCLS__": "warn" if r.get("odd") else "up" if r["leans"] > 0 else "down" if r["leans"] < 0 else "",
         "__ALERT__": f'<div class="alert">{html.escape(odd_note(r))}</div>' if r.get("odd") else "",
         "__VERDICT__": html.escape(r["verdict"]), "__STATS__": stats_html, "__ROWS__": rows, "__TZ__": html.escape(r["tz"]),
-        "__DISC__": DISCLAIMER, "__FLOORED__": (" " + html.escape(floored_note(r))) if floored_note(r) else "", "__CREATED__": r["created"], "__MODEL__": html.escape(r["model"] + (" · " + sampling_note(r) if sampling_note(r) else "")), "__PATHS__": str(r["paths_n"]),
+        "__DISC__": DISCLAIMER, "__FLOORED__": "".join(" " + html.escape(n) for n in (far_note(r), floored_note(r)) if n), "__CREATED__": r["created"], "__MODEL__": html.escape(r["model"] + (" · " + sampling_note(r) if sampling_note(r) else "")), "__PATHS__": str(r["paths_n"]),
         "__SOURCE__": html.escape(r["source"]), "__HIST__": str(r.get("history", len(r["candles"]))), "__JSON__": json.dumps(data, separators=(",", ":")).replace("</", "<\\/"),
     }
     out = TEMPLATE

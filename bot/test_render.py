@@ -214,3 +214,36 @@ def test_page_escapes_what_it_shows():
     r = result(label="<script>alert(1)</script>")
     html = page.build(r, "https://bot.test", 4 * HOUR)
     assert "<script>alert(1)</script>" not in html and "&lt;script&gt;" in html
+
+
+# ---------------------------------------------------------------- the reason given with an unusual forecast
+
+def odd_result(model="base", last=44_000.0, mean=70_800.0, z=-2.0, median=54_000.0):
+    return {"odd": True, "steps": 18, "usual_pct": 7.7, "last": last, "p50": [last, median], "dec": 1, "history": 494, "model": f"Kronos-{model}",
+            "wmean": mean, "wz": z}
+
+
+def test_an_unusual_forecast_names_the_distance_from_the_average_when_that_explains_it():
+    lines = render.odd_lines(odd_result())
+    assert len(lines) == 4 and "thấp hơn 38% so với mức trung bình (70,800.0) của 494 nến" in lines[2] and "small ít bị" in lines[3]
+    assert len(render.odd_lines(odd_result(), cause=False)) == 2                      # the chart image keeps the short form
+    assert len(render.odd_lines(odd_result(model="small"))) == 3                      # nothing to switch to
+    assert "cao hơn 50%" in render.odd_lines(odd_result(last=90_000.0, mean=60_000.0, z=2.1, median=75_000.0))[2]
+    # not the explanation: near the average, pointing away from it, or nothing known about the window
+    assert len(render.odd_lines(odd_result(z=-0.8))) == 2
+    assert len(render.odd_lines(odd_result(median=30_000.0))) == 2
+    assert len(render.odd_lines({k: v for k, v in odd_result().items() if k not in ("wmean", "wz")})) == 2
+    assert render.odd_lines({**odd_result(), "odd": False}) == [] and render.odd_cause({**odd_result(), "odd": False}) == []
+
+
+def test_far_from_the_average_a_pull_back_toward_it_is_not_called_a_lean():
+    base = {"last": 44_000.0, "p50": [44_000.0, 46_500.0], "dec": 1, "history": 494, "wmean": 70_800.0, "wz": -2.0, "leans": 1,
+            "verdict": "Nghiêng TĂNG", "odd": False}
+    r = dict(base)
+    render.mark_far(r)
+    assert (r["leans"], r["verdict"], r["far"]) == (0, "Không rõ hướng", True)
+    assert "thấp hơn 38% so với mức trung bình (70,800.0) của 494 nến" in render.far_note(r) and "không ghi hướng" in render.far_note(r)
+    for change in ({"wz": -1.2}, {"p50": [44_000.0, 42_000.0], "leans": -1, "verdict": "Nghiêng GIẢM"}, {"odd": True}, {"wz": None}):
+        r = {**base, **change}                                  # near the average, pointing away from it, already marked odd, unknown
+        render.mark_far(r)
+        assert "far" not in r and r["verdict"] == {**base, **change}["verdict"] and render.far_note(r) is None

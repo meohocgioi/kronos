@@ -380,6 +380,10 @@ def run(ctx: Ctx, chat_id: int, req: Req, csv_text: str | None = None, watch: di
             raise market.DataError("Kronos cho giá âm ở hơn nửa số đường giá: mã này đã rơi quá sâu trong các nến gần đây, "
                                    "ngoài thang đo mà model dùng được. Bạn thử khung nến nhỏ hơn nhé.")
         r["history"] = out.get("history", len(rows))
+        seen_closes = given[-r["history"]:, 3]  # what Kronos was shown: far from their mean it predicts a jump back to it
+        if len(seen_closes) > 1 and seen_closes.std() > 0:
+            r["wmean"], r["wz"] = float(seen_closes.mean()), round(float((seen_closes[-1] - seen_closes.mean()) / seen_closes.std()), 2)
+            render.mark_far(r)
         if req.kind != "csv":  # for /watch: when the next candle is finished, and about how many close in a month
             try:
                 r["next_close"] = market.next_close(mk, iv)

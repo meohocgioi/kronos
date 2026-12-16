@@ -124,14 +124,53 @@ def floored_note(r: dict) -> str | None:
     return f"⚠️ {share} paths bị model cho giá ≤ 0 (ghi là 0): mã này đã rơi quá sâu so với thang đo của Kronos." if f else None
 
 
-def odd_lines(r: dict) -> list[str]:
-    """Why a result is marked as odd, in two short sentences (empty for an ordinary result)."""
+FAR_STD = 1.5  # the last close this many standard deviations from the mean of the candles given to Kronos is "far"
+
+
+def odd_cause(r: dict) -> list[str]:
+    """For a result marked as odd: the usual reason, when it applies. Kronos sees prices relative to the mean of the
+    candles it is given, and far from that mean its paths jump back toward it (measured in bot/README.md)."""
+    z, mean, last = r.get("wz"), r.get("wmean"), r["last"]
+    if not r.get("odd") or z is None or not mean or abs(z) < FAR_STD or (r["p50"][-1] - last) * (mean - last) <= 0:
+        return []
+    out = [f"Lý do hay gặp: giá đang {'thấp' if last < mean else 'cao'} hơn {abs(last / mean - 1) * 100:.0f}% so với mức trung bình "
+           f"({fmt(mean, r['dec'])}) của {r.get('history') or 'các'} nến đưa cho model, và Kronos hay đoán giá bật về mức đó."]
+    if str(r.get("model", "")).endswith("base"):
+        out.append("Model small ít bị như vậy hơn base (đổi trong /setting).")
+    return out
+
+
+def mark_far(r: dict) -> None:
+    """Once r["wz"] and r["wmean"] are known: a forecast that points back at a mean the price is far from is not a lean.
+
+    Three years of H4 candles of four coins, 360 such moments: these forecasts pointed at the mean nine times in ten
+    and the price went that way half the time; the 10-90% band held the real price one time in four (bot/README.md).
+    """
+    z, mean, last = r.get("wz"), r.get("wmean"), r["last"]
+    if r.get("odd") or z is None or not mean or abs(z) < FAR_STD or (r["p50"][-1] - last) * (mean - last) <= 0:
+        return
+    r["far"] = True
+    if r.get("leans"):
+        r["leans"], r["verdict"] = 0, "Không rõ hướng"
+
+
+def far_note(r: dict) -> str | None:
+    if not r.get("far") or r.get("odd"):
+        return None
+    last, mean = r["last"], r["wmean"]
+    return (f"⚠️ Giá đang {'thấp' if last < mean else 'cao'} hơn {abs(last / mean - 1) * 100:.0f}% so với mức trung bình ({fmt(mean, r['dec'])}) của "
+            f"{r.get('history') or 'các'} nến đưa cho model. Lúc như vậy Kronos hay đoán giá bật về mức trung bình đó, nên bot không ghi hướng, "
+            f"và dải dự báo kém tin cậy hơn thường lệ.")
+
+
+def odd_lines(r: dict, cause: bool = True) -> list[str]:
+    """Why a result is marked as odd, in short sentences (empty for an ordinary result). cause=False: only the first two."""
     if not r.get("odd"):
         return []
     n, u = r["steps"], r.get("usual_pct")
     why = f"mã này hiếm khi đi quá ±{u:.{1 if u >= 1 else 2}f}% trong {n} nến" if u is not None else "mã này gần như đứng yên trong dữ liệu đã có"
     return [f"Median {pct(r['p50'][-1], r['last'])} sau {n} nến là mức bất thường: {why}.",
-            "Nhiều khả năng model đọc sai, đừng coi đây là tín hiệu."]
+            "Nhiều khả năng model đọc sai, đừng coi đây là tín hiệu."] + (odd_cause(r) if cause else [])
 
 
 def odd_note(r: dict) -> str | None:
@@ -154,7 +193,7 @@ def caption(r: dict, url: str | None, interval_s: int) -> str:
         "",
         f"<i>{r['model']} · {r['seconds']:.0f}s · {DISCLAIMER}</i>",
     ]
-    for note in (" ".join(odd_lines(r)), floored_note(r)):
+    for note in (" ".join(odd_lines(r)), far_note(r), floored_note(r)):
         if note:
             lines.insert(-2, note)
     if url:
@@ -189,7 +228,7 @@ def rich_result(r: dict, url: str | None, interval_s: int, buttons: str = "", ph
         out.append(f'<img src="tg://photo?id={PHOTO_ID}"/>')
     out.append(rich.table(rows))
     out.append(f"<p>{icon} <b>{esc(r['verdict'])}</b></p>")
-    for note in (" ".join(odd_lines(r)), floored_note(r)):
+    for note in (" ".join(odd_lines(r)), far_note(r), floored_note(r)):
         if note:
             out.append(f"<blockquote>{esc(note)}</blockquote>")
     if not url:
@@ -288,7 +327,7 @@ def figure(r: dict, interval_s: int):
     top = 0.87
     if r.get("odd"):  # said on the picture itself, which is what gets forwarded; above the plot, so it covers nothing
         top = 0.835
-        note = fig.text(0.035, 0.865, "  ".join(odd_lines(r)), color=WARN, fontsize=10.5, ha="left")
+        note = fig.text(0.035, 0.865, "  ".join(odd_lines(r, cause=False)), color=WARN, fontsize=10.5, ha="left")
         _fit(note, renderer, 0.965 * fig.bbox.width)
     fig.subplots_adjust(left=0.075, right=0.80, top=top, bottom=0.085)
     # Prices with many digits (0.000003653, or a six-figure index) need more room than the usual margins have.

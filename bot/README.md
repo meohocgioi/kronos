@@ -93,12 +93,36 @@ fall gave +12% in six days with 98% of paths higher. Kronos-base answered the sa
 further the last price was from the average of the candles shown, the harder the paths jumped back toward it.
 Daily and weekly charts are where a price is most often far from that average.
 
+Measured on 16 December 2026 over three years of 4-hour candles of BTC, ETH, SOL and LTC, forecasting 18 candles
+(100 paths, forecasts that do not overlap). "Far" means the last close was at least 1.5 standard deviations from
+the mean of the closes handed to Kronos; "near" means under 0.75.
+
+| 360 far moments | Median forecast move | Pointed back at the mean | Direction right | Median error | Real price inside the 10–90% band | Labelled unusual |
+|---|---|---|---|---|---|---|
+| small, full history | 5.3% | 95% | 52% | 5.9% | 24% | 25% |
+| small, 256 candles | 4.9% | 91% | 54% | 6.6% | 25% | 28% |
+| base, full history | 15.0% | 100% | 52% | 15.8% | 4% | 92% |
+| base, 256 candles | 5.0% | 92% | 54% | 6.3% | 31% | 28% |
+
+The real move over those 18 candles had a median of 3.6%, which is also the error of forecasting no change at
+all, and the price went back toward the mean in 52% of the moments. So far from the mean every setting did worse
+than "the price stays where it is", and Kronos-base with the full history did far worse. In the 160 near moments
+the settings were alike (median error 3.1% to 4.1% against a real move of 2.4%, band 43% to 56%).
+
+On the scalping timeframes (30 days of M5 and 60 days of M15 of the same four coins, 1,600 forecasts of 6 candles
+per model, 14 December 2026) the median pointed the right way in 50.2% (small) and 52.0% (base) of the forecasts,
+the band held the real price in 57% for both, and the real spread of outcomes was about 1.7 times the band.
+
 What the bot does about it: it works out how far that market usually moves over the same number of candles
 (`render.usual_move`: about the size nine in ten of its moves stay under, estimated from its single-candle moves
 and, when the history holds at least 100 stretches of that length, also measured over them; the larger of the
 two counts). When the median move is larger than that, the result is delivered with the label **Dự báo bất
 thường** and the comparison, not as a lean. This catches the absurd cases only. A result without the label is
 not confirmed by it.
+
+Every result also records how far the last close is from the mean of the candles Kronos was given. A result
+labelled unusual then says so as the likely reason (and, for Kronos-base, that small does this less). A result
+that is not labelled unusual but is far from that mean and points back at it gets no lean, and a note saying why.
 
 So use the bot to see the range Kronos expects (knowing the real range is wider) and to compare timeframes, and
 take a lean as a reason to look at the chart, not as a signal.
